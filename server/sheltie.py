@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.17"
+SERVER_VERSION = "1.0.18"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -6913,6 +6913,109 @@ HOOK_SEND_WAIT = 1.0          # send가 바로 전달됐는지 기다려 보는 
 # hook-wait가 wait 요청 본문에 넣는 자기 표시 {"started": 프로세스 시작 time.time(), "pid": pid}.
 # 서버는 세션마다 본 가장 늦은 started만 대기자로 받는다(옛 Stop의 프로세스가 재접속해 새 것을 밀어내지 않게).
 HOOK_WAIT_STAMP_KEY = "sheltie_wait"
+# 턴은 끝났지만 백그라운드 작업이 남은 Claude 세션(Stop 본문 background_tasks, 2.1.331 실측: 백그라운드 Bash·
+# 서브에이전트·워크플로·monitor의 {id, type, status, description}). 남은 작업이 있으면 done 대신 working으로 보이고,
+# 대화 기록에 그 작업의 <task-notification>이 오거나 다음 Stop이 빈 목록을 주면 done. 감시(monitor)는 일이 아니다
+# (persistent면 세션 끝까지 돈다). 예약 깨우기(session_crons)도 진행 중으로 치지 않는다.
+HOOK_BG_SKIP_TYPES = ("monitor",)
+HOOK_BG_END_STATUSES = ("completed", "failed", "killed", "stopped")
+HOOK_BG_MAX_TASKS = 200
+HOOK_BG_GRACE_SEC = 20        # 완료 기록을 본 뒤 깨어난 턴이 시작할 틈. 그 안에 턴이 시작하면 그 턴의 Stop을 기다린다
+HOOK_BG_MAX_SEC = 6 * 3600    # 완료 기록 없이 이만큼 지나면 working을 거둔다(알림이 끝내 오지 않는 경우)
+HOOK_BG_READ_MAX = 4 * 1024 * 1024  # 한 번에 읽을 대화 기록 늘어난 부분 상한
+HOOK_BG_NOTE_RE = re.compile(r"<task-id>([A-Za-z0-9_-]{1,64})</task-id>")
+# hook 하위 명령이 Stop 본문에 넣는 자기 부모 pid(Claude 프로세스). 서버는 이 pid가 사라지면 남은 작업도 끝난 것으로 본다.
+HOOK_PPID_KEY = "sheltie_ppid"
+
+
+def hook_bg_tasks(body):
+    """Stop의 background_tasks → 진행 중 작업 id 집합(monitor·끝난 것 제외). 필드가 없는 옛 버전은 None."""
+    v = body.get("background_tasks") if isinstance(body, dict) else None
+    if not isinstance(v, list):
+        return None
+    ids = set()
+    for t in v[:HOOK_BG_MAX_TASKS]:
+        if not isinstance(t, dict):
+            continue
+        i = t.get("id")
+        if not isinstance(i, str) or not i or len(i) > 64:
+            continue
+        if t.get("type") in HOOK_BG_SKIP_TYPES or t.get("status") in HOOK_BG_END_STATUSES:
+            continue
+        ids.add(i)
+    return ids
+
+
+def hook_bg_notes(path, off, limit=HOOK_BG_READ_MAX):
+    """대화 기록 off 뒤에 붙은 줄에서 끝난 백그라운드 작업 id 집합과 다음 off. 마지막 줄이 덜 쓰였으면 거기서 멈춘다.
+    알림 블록은 사용자 쪽 줄(queue-operation·user 글·attachment)에서만 센다(도구 출력에 인용된 글은 넘긴다)."""
+    done = set()
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size < off:  # 파일이 바뀌었다(덮어씀): 처음부터
+                off = 0
+            f.seek(off)
+            data = f.read(min(limit, size - off))
+    except OSError:
+        return done, off
+    end = data.rfind(b"\n")
+    if end < 0:
+        return done, off
+    for raw in data[:end].split(b"\n"):
+        if b"<task-notification>" not in raw:
+            continue
+        try:
+            d = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        kind = d.get("type")
+        if kind == "queue-operation":
+            text = d.get("content")
+        elif kind == "attachment":
+            text = json.dumps(d.get("attachment"), ensure_ascii=False)
+        elif kind == "user":
+            c = (d.get("message") or {}).get("content") if isinstance(d.get("message"), dict) else None
+            if isinstance(c, list):
+                text = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"
+                                 and isinstance(b.get("text"), str))
+            else:
+                text = c
+        else:
+            continue
+        if isinstance(text, str):
+            done.update(HOOK_BG_NOTE_RE.findall(text))
+    return done, off + end + 1
+
+
+def claude_pid_alive(pid):
+    """pid가 살아 있는 Claude 프로세스면 True, 없으면 False, Claude가 아니거나 알 수 없으면 None(윈도우 포함)."""
+    if IS_WINDOWS or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        r = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    name = (r.stdout or "").strip()
+    if r.returncode != 0 or not name:
+        return False
+    return True if "claude" in os.path.basename(name).lower() else None
+
+
+def hook_add_ppid(raw, ppid=None):
+    """Claude Stop 훅 본문에 부모 pid(HOOK_PPID_KEY)를 넣는다. 다른 이벤트나 읽을 수 없는 본문은 그대로."""
+    if b'"Stop"' not in raw:
+        return raw
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(d, dict) or d.get("hook_event_name") != "Stop":
+        return raw
+    d[HOOK_PPID_KEY] = os.getppid() if ppid is None else ppid
+    return json.dumps(d, ensure_ascii=False).encode("utf-8")
 
 
 def hook_wait_stamp(body):
@@ -7398,6 +7501,7 @@ class HookBackend:
         self.titles = titles  # DesktopTitles 또는 None(제목 없이 폴더 이름)
         self.lock = threading.Lock()
         self.sessions = {}
+        self.proc_alive = claude_pid_alive  # pid → True/False/None(모름)
 
     def has(self, tid):
         with self.lock:
@@ -7439,6 +7543,69 @@ class HookBackend:
             s["status_ms"] = int(self.wall() * 1000)
             if new_turn:
                 s["turn"] += 1
+
+    def set_bg(self, tid, ids, pid=None):
+        """Stop: 남은 백그라운드 작업(id 집합)을 기억한다. 비었거나 None이면 지운다. pid는 살아 있는 Claude일 때만 쓴다.
+        대화 기록은 지금 끝부터 읽는다(이 턴까지 끝난 작업은 목록에 없다)."""
+        if ids and pid is not None and self.proc_alive(pid) is not True:
+            pid = None
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return
+            if not ids:
+                s["bg"] = None
+                return
+            off = 0
+            if s["transcript"]:
+                try:
+                    off = os.path.getsize(s["transcript"])
+                except OSError:
+                    off = 0
+            s["bg"] = {"ids": set(ids), "pid": pid, "since": self.wall(), "off": off, "empty_at": None}
+
+    def clear_bg(self, tid):
+        """세션을 다시 시작했다: 지난 프로세스의 백그라운드 작업은 없다. 지웠으면 True."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None or not s.get("bg"):
+                return False
+            s["bg"] = None
+            s["status_ms"] = int(self.wall() * 1000)
+            return True
+
+    def bg_poll(self):
+        """백그라운드 작업이 남은 세션을 다시 본다: 대화 기록의 완료 알림, Claude 프로세스, 상한 시간.
+        반환: working을 거둔 [(tid, 이유)]."""
+        with self.lock:
+            items = [(t, s["bg"], dict(s["bg"]), s["transcript"]) for t, s in self.sessions.items() if s.get("bg")]
+        ended = []
+        for tid, ref, bg, path in items:
+            now = self.wall()
+            ids, off, reason = set(bg["ids"]), bg["off"], None
+            if path:
+                done, off = hook_bg_notes(path, off)
+                ids -= done
+            empty_at = None
+            if not ids:
+                empty_at = bg["empty_at"] if bg["empty_at"] is not None else now
+                if now - empty_at >= HOOK_BG_GRACE_SEC:
+                    reason = "done"
+            if reason is None and bg["pid"] is not None and self.proc_alive(bg["pid"]) is False:
+                reason = "process_gone"
+            if reason is None and now - bg["since"] >= HOOK_BG_MAX_SEC:
+                reason = "timeout"
+            with self.lock:
+                s = self.sessions.get(tid)
+                if s is None or s.get("bg") is not ref:
+                    continue  # 그사이 새 Stop·세션 끝
+                if reason:
+                    s["bg"] = None
+                    s["status_ms"] = int(now * 1000)
+                    ended.append((tid, reason))
+                else:
+                    ref.update(ids=ids, off=off, empty_at=empty_at)
+        return ended
 
     def new_stop(self, tid, key):
         """Stop의 턴 id가 지난 Stop과 다르면 True(턴 id가 없으면 False)."""
@@ -7642,6 +7809,9 @@ class HookBackend:
     def _status(self, s):
         if s["holds"]:
             return dict(s["holds"][0].status)
+        if s["base"].get("state") == "done" and s.get("bg"):
+            # 턴은 끝났지만 백그라운드 작업이 남았다: 진행 중으로 보인다(폰 글 전달은 base로 판정해 막지 않는다)
+            return {"state": "working", "app": s["base"]["app"]}
         return dict(s["base"])
 
     def _name(self, agent, session_id, folder):
@@ -8486,6 +8656,9 @@ class App:
 
     def poll(self, initial=False):
         self.hooks.prune()
+        for tid, reason in self.hooks.bg_poll():
+            log.info("훅 백그라운드 작업 끝 %s (%s)", tid, reason)
+            self._hook_observe(tid)
         try:
             terms = self.hc.ls()
         except HcError as e:
@@ -8694,8 +8867,19 @@ class App:
             if self.hooks.new_stop(tid, body.get("turn_id") or body.get("prompt_id")):
                 self.hooks.set_base(tid, "working")
                 self._hook_observe(tid)
+            # 남은 백그라운드 작업이 있으면 done 대신 working으로 보이고 끝남 알림도 작업이 끝날 때로 미룬다
+            bg = hook_bg_tasks(body) if agent == "claude" else None
+            self.hooks.set_bg(tid, bg, body.get(HOOK_PPID_KEY))
+            if bg:
+                log.info("훅 턴 끝, 백그라운드 작업 남음 %s: %s", tid, ",".join(sorted(bg))[:200])
             self.hooks.set_base(tid, "done", new_turn=True)
             self._hook_observe(tid)
+            return None
+        if ev == "SessionStart":
+            # 새로 띄웠거나 이어 열었다(압축·clear는 같은 프로세스): 지난 프로세스의 백그라운드 작업은 없다
+            if body.get("source") in ("startup", "resume") and self.hooks.clear_bg(tid):
+                log.info("훅 백그라운드 작업 거둠 %s (세션 다시 시작)", tid)
+                self._hook_observe(tid)
             return None
         tool = body.get("tool_name")
         if ev == "PermissionRequest":
@@ -11318,6 +11502,8 @@ def cmd_hook(args, stdin=None, stdout=None, env=None, timeout=HOOK_CLIENT_TIMEOU
         raw = (stdin if stdin is not None else sys.stdin.buffer).read(HOOK_MAX_BODY + 1)
         if not raw or len(raw) > HOOK_MAX_BODY:
             return 0
+        if agent == "claude":
+            raw = hook_add_ppid(raw)  # 서버가 백그라운드 작업이 남은 세션의 Claude가 살아 있는지 본다
         cfg = load_config()
         tok = cfg.get("token") or ""
         if not tok:
