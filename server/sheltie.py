@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.21"
+SERVER_VERSION = "1.0.22"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -3832,6 +3832,134 @@ def _parse_grok_transcript(recs, limit):
     return turns[-limit:] if limit else turns, cut
 
 
+AGY_RECORD_TYPES = ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE")
+AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+AGY_USER_META_RE = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?</\1>\s*", re.S)
+AGY_GENERIC_TS_RE = re.compile(r"^(?:(?:Created|Completed) At: [^\n]*\n)+")
+AGY_SUMMARY_KEY_MAP = {"CommandLine": "command", "Path": "file_path", "TargetFile": "file_path",
+                       "SearchPath": "path", "Query": "query", "toolSummary": "description",
+                       "Content": "content"}
+
+
+def _is_agy_record(rec):
+    return (isinstance(rec.get("step_index"), int) and not isinstance(rec.get("step_index"), bool)
+            and rec.get("type") in AGY_RECORD_TYPES)
+
+
+def _agy_user_text(text):
+    if not isinstance(text, str):
+        return None
+    m = AGY_USER_REQ_RE.search(text)
+    cleaned = m.group(1) if m else AGY_USER_META_RE.sub("", text)
+    cleaned = cleaned.strip()
+    return cleaned or None
+
+
+def _agy_tool_args(args):
+    """transcript.jsonl은 args 값이 한 번 더 JSON 문자열화돼 있고, transcript_full.jsonl은 원래 값이다. 둘 다 푼다."""
+    if not isinstance(args, dict):
+        return {}
+    out = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+                if isinstance(parsed, (str, int, float, bool, list, dict)):
+                    v = parsed
+            except ValueError:
+                pass
+        out[k] = v
+    return out
+
+
+def _agy_tool_summary(name, inp):
+    if not isinstance(inp, dict):
+        return ""
+    mapped = dict(inp)
+    for src, dst in AGY_SUMMARY_KEY_MAP.items():
+        if dst not in mapped and isinstance(inp.get(src), str) and inp[src].strip():
+            mapped[dst] = inp[src]
+    return _tool_summary(name, mapped)
+
+
+def _agy_generic_output(rec):
+    raw = rec.get("content") if isinstance(rec.get("content"), str) else ""
+    cleaned = AGY_GENERIC_TS_RE.sub("", raw).strip()
+    status = rec.get("status")
+    if status == "ERROR":
+        err = rec.get("error") if isinstance(rec.get("error"), str) else ""
+        return (cleaned or err.strip() or None), "error"
+    if status == "DONE":
+        return (cleaned or None), "ok"
+    return (cleaned or None), "pending"
+
+
+def _parse_agy_transcript(recs, limit):
+    """Antigravity(앱 2.0·CLI agy) transcript_full.jsonl·transcript.jsonl → (turns, 잘렸는지).
+    USER_INPUT(<USER_REQUEST> 본문 + media 첨부), PLANNER_RESPONSE(thinking·content·tool_calls),
+    GENERIC(직전 PLANNER_RESPONSE의 tool_calls 순서대로 결과·상태). SYSTEM_MESSAGE는 숨긴다."""
+    turns = []
+    pending_tools = []
+    for rec in recs:
+        if not _is_agy_record(rec):
+            continue
+        typ = rec.get("type")
+        if typ == "USER_INPUT":
+            pending_tools = []
+            parts = []
+            t = _agy_user_text(rec.get("content"))
+            if t:
+                parts.append({"kind": "text", "text": _cap(t)})
+                parts.extend(_file_part(p) for p in _upload_paths(t))
+            media = rec.get("media")
+            if isinstance(media, list):
+                for item in media:
+                    uri = item.get("uri") if isinstance(item, dict) else None
+                    if not isinstance(uri, str) or not uri.strip():
+                        continue
+                    fp = _file_part(uri.strip())
+                    mt = item.get("mime_type") if isinstance(item.get("mime_type"), str) else ""
+                    if fp["media"] == "file":
+                        if mt.startswith("image/"):
+                            fp["media"] = "image"
+                        elif mt.startswith("video/"):
+                            fp["media"] = "video"
+                    parts.append(fp)
+            if parts:
+                turns.append({"role": "user", "parts": parts})
+        elif typ == "PLANNER_RESPONSE":
+            parts = []
+            thinking = rec.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                parts.append({"kind": "thinking", "text": _cap(thinking)})
+            content = rec.get("content")
+            if isinstance(content, str) and content.strip():
+                parts.append({"kind": "text", "text": _cap(content)})
+            pending_tools = []
+            tcs = rec.get("tool_calls")
+            if isinstance(tcs, list):
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = tc.get("name") if isinstance(tc.get("name"), str) else "?"
+                    inp = _agy_tool_args(tc.get("args"))
+                    tool = {"kind": "tool", "name": name, "summary": _agy_tool_summary(name, inp),
+                            "input": _cap_obj(inp), "output": None, "state": "pending"}
+                    parts.append(tool)
+                    pending_tools.append(tool)
+            if parts:
+                _codex_add(turns, "assistant", parts)
+        elif typ == "GENERIC":
+            if not pending_tools:
+                continue
+            tool = pending_tools.pop(0)
+            out, state = _agy_generic_output(rec)
+            tool["output"] = _cap(_strip_ansi(out)) if out else None
+            tool["state"] = state
+    cut = len(turns) > limit
+    return turns[-limit:] if limit else turns, cut
+
+
 # 대화 속 첨부(SendUserFile로 보낸 파일, 사용자가 붙인 이미지, Sheltie로 올린 첨부). 대화 기록에는
 # {"kind": "file", "ref", "name", "media": image|video|file, "caption"?} 파트로 넣고, 바이트는
 # GET /api/terminals/<id>/attachment?ref=가 그 대화 기록에 실제로 나온 ref만 내준다.
@@ -3906,6 +4034,20 @@ def transcript_refs(turns):
     return {p["ref"] for t in turns for p in t["parts"] if p.get("kind") == "file"}
 
 
+def _is_agy_upload(norm, home):
+    """~/.gemini/antigravity(-cli)/brain/<cid>/.user_uploaded/<파일>: 사용자가 대화에 올린 첨부만."""
+    rh = os.path.realpath(home)
+    for sub in ("antigravity", "antigravity-cli"):
+        base = os.path.realpath(os.path.join(rh, ".gemini", sub, "brain"))
+        prefix = base.rstrip(os.sep) + os.sep
+        if norm.startswith(prefix):
+            rest = norm[len(prefix):].split(os.sep)
+            if (len(rest) == 3 and AGY_CID_RE.match(rest[0]) and rest[1] == ".user_uploaded"
+                    and rest[2] and not rest[2].startswith(".")):
+                return True
+    return False
+
+
 def open_attachment_path(path, home):
     """대화 기록에 나온 첨부 파일 열기: 절대 경로, 홈 아래, ..·심볼릭 링크 없이(경로 어디에도), 일반 파일, FILE_MAX까지."""
     if not isinstance(path, str) or not is_abs_path(path) or "\x00" in path:
@@ -3913,7 +4055,7 @@ def open_attachment_path(path, home):
     if ".." in re.split(r"[\\/]", path):
         raise ApiError(400, "bad_path")
     norm = os.path.normpath(path)
-    if os.path.realpath(norm) != norm or rel_to_home(norm, home) is None:
+    if os.path.realpath(norm) != norm or (rel_to_home(norm, home) is None and not _is_agy_upload(norm, home)):
         raise ApiError(400, "bad_path")
     if IS_WINDOWS and is_reparse_point(norm):
         raise ApiError(400, "bad_path")
@@ -3943,6 +4085,8 @@ def parse_transcript(lines, limit=50):
         return _parse_copilot_transcript(recs, limit)
     if any(_is_qwen_record(r) for r in recs[:50]):
         return _parse_qwen_transcript(recs, limit)
+    if any(_is_agy_record(r) for r in recs[:50]):
+        return _parse_agy_transcript(recs, limit)
     turns = []
     tools = {}
     for rec in recs:
@@ -7201,6 +7345,9 @@ def agy_hook_body(raw):
     cwd = raw.get("cwd") if isinstance(raw.get("cwd"), str) and raw.get("cwd") else (
         ws[0] if isinstance(ws, list) and ws and isinstance(ws[0], str) else None)
     out = {"session_id": cid, "cwd": cwd}
+    tp = raw.get("transcriptPath")
+    if isinstance(tp, str) and tp:
+        out["transcript_path"] = tp
     if ev == "PreInvocation":
         if raw.get("invocationNum") != 0:
             return None
@@ -7222,14 +7369,33 @@ def agy_hook_body(raw):
     return out
 
 
+AGY_CID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def agy_transcript_path(cid, home):
+    """Antigravity conversationId → brain/<cid>/.system_generated/logs/transcript(_full).jsonl. 없으면 None."""
+    if not isinstance(cid, str) or not AGY_CID_RE.match(cid):
+        return None
+    for sub in ("antigravity", "antigravity-cli"):
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = os.path.join(home, ".gemini", sub, "brain", cid, ".system_generated", "logs", fname)
+            if os.path.isfile(p):
+                found = hook_transcript_path(p, home)
+                if found:
+                    return found
+    return None
+
+
 def hook_transcript_path(path, home):
-    """훅이 준 transcript_path가 ~/.claude/projects, Codex sessions, Qwen projects 아래 .jsonl이면 실제 경로, 아니면 None."""
+    """훅이 준 transcript_path가 ~/.claude/projects, Codex sessions, Qwen projects, Antigravity brain 아래 .jsonl이면 실제 경로, 아니면 None."""
     if not isinstance(path, str) or not path.endswith(".jsonl") or "\x00" in path or len(path) > 4096:
         return None
     try:
         real = os.path.realpath(path)
         for base in (os.path.join(home, ".claude", "projects"), codex_sessions_dir(home),
-                     os.path.join(qwen_dir(home), "projects")):
+                     os.path.join(qwen_dir(home), "projects"),
+                     os.path.join(home, ".gemini", "antigravity", "brain"),
+                     os.path.join(home, ".gemini", "antigravity-cli", "brain")):
             rb = os.path.realpath(base)
             if real.startswith(rb.rstrip(os.sep) + os.sep):
                 return real
@@ -7632,12 +7798,106 @@ class DesktopTitles:
             return list(self._by_local.get(local_id, []))
 
 
+def agy_summary_dbs(home=None):
+    """Antigravity 대화 요약 DB 경로(CLI 먼저, 앱 나중: 둘 다 있으면 앱 DB의 제목을 우선)."""
+    home = home or os.path.expanduser("~")
+    return [os.path.join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"),
+            os.path.join(home, ".gemini", "antigravity", "conversation_summaries.db")]
+
+
+class AgyTitles:
+    """Antigravity conversationId → 대화 제목(conversation_summaries.db 읽기 전용).
+    title이 있으면 그것을, 비어 있으면(CLI 세션) preview 첫 줄을 쓴다. db·wal의 mtime·크기가 바뀐 것만 다시 읽고
+    ttl마다 한 번 확인한다. 파일이 없거나 못 읽으면 None(폴더 이름을 쓴다)."""
+
+    def __init__(self, paths, ttl=DESKTOP_TITLES_TTL, clock=time.monotonic):
+        self.paths = [paths] if isinstance(paths, str) else list(paths)
+        self.ttl = ttl
+        self.clock = clock
+        self.lock = threading.Lock()
+        self._db_state = {}  # path → [(mtime_ns, size) | None, …]
+        self._by_db = {}     # path → {cid: (explicit_title, text)}
+        self._by_id = {}
+        self._at = None
+
+    @staticmethod
+    def _clean(text):
+        t = _agy_user_text(text)
+        if not t:
+            return ""
+        return " ".join(t.split())[:DESKTOP_TITLES_MAX]
+
+    @staticmethod
+    def _stat_key(path):
+        key = []
+        for f in (path, path + "-wal"):
+            try:
+                st = os.stat(f, follow_symlinks=False)
+                key.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                key.append(None)
+        return tuple(key)
+
+    def _scan(self):
+        changed = False
+        for p in self.paths:
+            key = self._stat_key(p)
+            if self._db_state.get(p) == key:
+                continue
+            changed = True
+            self._db_state[p] = key
+            if key[0] is None:
+                self._by_db.pop(p, None)
+                continue
+            rows = _opencode_query(p, "SELECT conversation_id, title, preview FROM conversation_summaries")
+            if rows is None:
+                continue  # 잠김 등 일시 오류면 이전 캐시를 유지한다
+            entries = {}
+            for cid, title, preview in rows:
+                if not isinstance(cid, str) or not cid:
+                    continue
+                t = self._clean(title)
+                if t:
+                    entries[cid] = (True, t)
+                else:
+                    pv = self._clean(preview)
+                    if pv:
+                        entries[cid] = (False, pv)
+            self._by_db[p] = entries
+        if not changed:
+            return
+        merged = {}
+        for p in self.paths:
+            for cid, (explicit, text) in self._by_db.get(p, {}).items():
+                prev = merged.get(cid)
+                if prev is None or explicit or not prev[0]:
+                    merged[cid] = (explicit, text)
+        self._by_id = {cid: text for cid, (_, text) in merged.items()}
+
+    def _refresh(self):
+        now = self.clock()
+        if self._at is None or now - self._at >= self.ttl:
+            self._at = now
+            try:
+                self._scan()
+            except Exception:  # DB 모양이 바뀌어도 목록은 폴더 이름으로 계속 나와야 한다
+                log.warning("Antigravity 세션 제목 읽기 실패", exc_info=True)
+
+    def title(self, session_id):
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        with self.lock:
+            self._refresh()
+            return self._by_id.get(session_id)
+
+
 class HookBackend:
     """훅 세션 저장소. Hc와 같은 ls/get 모양을 준다(read·keys·send는 MultiBackend가 거절한다)."""
 
-    def __init__(self, wall=time.time, titles=None):
+    def __init__(self, wall=time.time, titles=None, agy_titles=None):
         self.wall = wall
         self.titles = titles  # DesktopTitles 또는 None(제목 없이 폴더 이름)
+        self.agy_titles = agy_titles  # AgyTitles 또는 None
         self.lock = threading.Lock()
         self.sessions = {}
         self.proc_alive = claude_pid_alive  # pid → True/False/None(모름)
@@ -7654,6 +7914,8 @@ class HookBackend:
             tp = hook_opencode_db(body.get("opencode_db"), home)
         else:
             tp = hook_transcript_path(body.get("transcript_path"), home)
+            if tp is None and agent == "agy":
+                tp = agy_transcript_path(body.get("session_id"), home)
         with self.lock:
             s = self.sessions.get(tid)
             new = s is None
@@ -8007,9 +8269,13 @@ class HookBackend:
         return dict(s["base"])
 
     def _name(self, agent, session_id, folder):
-        """Claude 세션은 데스크톱 앱 사이드바 제목, 없으면 폴더 이름. 잠금 밖에서 부른다(파일을 읽을 수 있다)."""
+        """Claude·Antigravity 세션은 앱 대화 제목, 없으면 폴더 이름. 잠금 밖에서 부른다(파일을 읽을 수 있다)."""
         if agent == "claude" and self.titles is not None:
             t = self.titles.title(session_id)
+            if t:
+                return t
+        if agent == "agy" and self.agy_titles is not None:
+            t = self.agy_titles.title(session_id)
             if t:
                 return t
         return folder
@@ -8241,9 +8507,10 @@ AGENTS = {
             "preview": None,
             "push_wait": lambda: PUSH_PROMPT_BUDGET, "retry": False, "screen": None, "card_status": True,
             "approve_keys": _amp_status_approve, "reject_status_keys": _amp_status_reject, "send_guard": True},
-    # Antigravity CLI(agy)는 훅 세션으로만 붙는다(화면·hc 터미널 없음). 승인은 훅 붙잡기, 대화 기록 보기·미리보기는 없다.
+    # Antigravity(앱 2.0·CLI agy)는 훅 세션으로만 붙는다(화면·hc 터미널 없음). 승인은 훅 붙잡기,
+    # 제목은 conversation_summaries.db, 대화 보기·미리보기는 brain/<cid>/.system_generated/logs/transcript*.jsonl.
     "agy": {"match": _named("agy"), "parse": lambda lines, plan_reader=None: None, "free_text": _free_text_digit,
-            "transcript": lambda info, home, runner=None: (None, None), "preview": None,
+            "transcript": lambda info, home, runner=None: (None, None),
             "push_wait": lambda: PUSH_PROMPT_BUDGET, "retry": False, "screen": None, "send_guard": True},
 }
 AGENT_ORDER = ("claude", "codex", "gemini", "copilot", "qwen", "opencode", "grok", "cursor", "amp", "agy")
@@ -9390,7 +9657,10 @@ class App:
             return sid, None, False
         if agent == "opencode":
             return sid, hook_opencode_db(path, self.home), True
-        return sid, hook_transcript_path(path, self.home), False
+        tp = hook_transcript_path(path, self.home)
+        if tp is None and agent == "agy":
+            tp = agy_transcript_path(sid, self.home)
+        return sid, tp, False
 
     def _hook_preview(self, tid):
         sid, path, sqlite = self._hook_record(tid)
@@ -11604,7 +11874,8 @@ def build_app(cfg):
         pusher = RelayPusher(cfg, devices, push_log=push_log)
     else:
         pusher = ApnsPusher(cfg, devices, push_log=push_log)
-    hooks = HookBackend(titles=DesktopTitles(desktop_sessions_dirs()))
+    hooks = HookBackend(titles=DesktopTitles(desktop_sessions_dirs()),
+                        agy_titles=AgyTitles(agy_summary_dbs(cfg.get("home"))))
     return App(cfg, MultiBackend(Hc(cfg["hc_path"]), hooks), devices, pusher, push_log=push_log)
 
 

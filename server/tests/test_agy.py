@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ class AgyHookTests(hb.HookBase):
         b = hr.agy_hook_body(load("agy-pretooluse-run-command-1.5.8.json"))
         self.assertEqual((b["hook_event_name"], b["session_id"], b["cwd"], b["tool_name"]),
                          ("PreToolUse", CID, "/Users/me/proj", "run_command"))
+        self.assertTrue(b["transcript_path"].endswith("transcript_full.jsonl"))
         self.assertEqual(b["tool_input"]["command"], "ls")
         self.assertEqual(b["tool_input"]["CommandLine"], "ls")
         w = hr.agy_hook_body(load("agy-pretooluse-write-file-1.5.8.json"))["tool_input"]
@@ -111,6 +113,170 @@ class AgyHookTests(hb.HookBase):
         self.post("session-start")
         code, res = self.req("POST", "/hook/agy/wait", load("agy-stop-1.5.8.json"))
         self.assertEqual((code, res), (200, {"end": "unsupported"}))
+
+    def _write_agy_db(self, sub, rows):
+        db = os.path.join(self.home, ".gemini", sub, "conversation_summaries.db")
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
+                    "preview TEXT NOT NULL DEFAULT '')")
+        con.executemany("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)", rows)
+        con.commit()
+        con.close()
+        return db
+
+    def _write_agy_transcript(self, sub, cid, recs, fname="transcript_full.jsonl"):
+        p = os.path.join(self.home, ".gemini", sub, "brain", cid, ".system_generated", "logs", fname)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        return p
+
+    def test_title_preview_transcript_and_attachment(self):
+        self._write_agy_db("antigravity", [(CID, "iPhone Sheltie Version Check", "iPhone Sheltie Version Check")])
+        self.app.hooks.agy_titles = hr.AgyTitles(hr.agy_summary_dbs(self.home), ttl=15)
+        img = os.path.join(self.home, ".gemini", "antigravity", "brain", CID, ".user_uploaded", "shot.jpg")
+        os.makedirs(os.path.dirname(img), exist_ok=True)
+        with open(img, "wb") as f:
+            f.write(b"\xff\xd8\xff\xd9")
+        recs = [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "<USER_REQUEST>\n지금 최신버전이야?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>",
+             "media": [{"mime_type": "image/jpeg", "uri": img}]},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "Check device version first.",
+             "tool_calls": [
+                 {"name": "read_file", "args": {"Path": os.path.join(self.home, "proj", "CLAUDE.md")}},
+                 {"name": "run_command", "args": {"CommandLine": "git status", "WaitMsBeforeAsync": 5000}},
+             ]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Created At: 2026-11-29T23:08:15+09:00\nCompleted At: 2026-11-29T23:08:16+09:00\n# Sheltie"},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR", "error": "git failed",
+             "content": "Created At: 2026-11-29T23:08:15+09:00\nCompleted At: 2026-11-29T23:08:16+09:00\nEncountered error: git failed"},
+            {"step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "hidden notice"},
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "content": "아니, **한 빌드 전** 버전이야."},
+        ]
+        tp = self._write_agy_transcript("antigravity", CID, recs)
+        self.assertEqual(self.post("stop", transcriptPath=tp), (200, None))
+
+        code, body = self.req("GET", "/api/terminals")
+        self.assertEqual(code, 200)
+        h = {t["id"]: t for t in body["terminals"]}[TID]
+        self.assertEqual(h["name"], "iPhone Sheltie Version Check")
+        self.assertEqual(h["preview"], "아니, 한 빌드 전 버전이야.")
+
+        code, tr = self.req("GET", "/api/terminals/%s/transcript?limit=50" % TID)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(tr["turns"]), 2)
+        u_parts = tr["turns"][0]["parts"]
+        self.assertEqual(u_parts[0], {"kind": "text", "text": "지금 최신버전이야?"})
+        self.assertEqual(u_parts[1]["kind"], "file")
+        self.assertEqual((u_parts[1]["name"], u_parts[1]["media"]), ("shot.jpg", "image"))
+        a_parts = tr["turns"][1]["parts"]
+        self.assertEqual([p["kind"] for p in a_parts], ["thinking", "tool", "tool", "text"])
+        self.assertEqual((a_parts[1]["state"], a_parts[1]["output"]), ("ok", "# Sheltie"))
+        self.assertEqual((a_parts[2]["state"], a_parts[2]["name"]), ("error", "run_command"))
+        self.assertEqual(a_parts[2]["summary"], "git status")
+        self.assertEqual(a_parts[3]["text"], "아니, **한 빌드 전** 버전이야.")
+
+        # 대화 속 사용자 첨부 파일 서빙 + 민감 경로 차단
+        fd, size, _ = self.app.api_attachment(TID, img)[1:]
+        try:
+            self.assertEqual(size, 4)
+        finally:
+            os.close(fd)
+        secret = os.path.join(self.home, ".gemini", "oauth_creds.json")
+        with open(secret, "w", encoding="utf-8") as f:
+            f.write("{}")
+        with self.assertRaises(hr.ApiError) as e:
+            hr.open_attachment_path(secret, self.home)
+        self.assertEqual(e.exception.code, 400)
+        with self.assertRaises(hr.ApiError) as e:
+            hr.open_attachment_path(tp, self.home)
+        self.assertEqual(e.exception.code, 400)
+
+    def test_transcript_fallback_without_hook_path(self):
+        # 훅 본문에 transcriptPath가 없어도 conversationId로 brain 아래 기록을 찾는다
+        self._write_agy_transcript("antigravity", CID, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "<USER_REQUEST>\n안녕\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "content": "반가워!"},
+        ], fname="transcript.jsonl")
+        self.assertEqual(self.post("stop", transcriptPath=""), (200, None))
+        code, body = self.req("GET", "/api/terminals")
+        h = {t["id"]: t for t in body["terminals"]}[TID]
+        self.assertEqual(h["preview"], "반가워!")
+
+
+class AgyTitlesAndParserTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _make_db(self, rel, rows):
+        p = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        con = sqlite3.connect(p)
+        con.execute("CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
+                    "preview TEXT NOT NULL DEFAULT '')")
+        con.executemany("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)", rows)
+        con.commit()
+        con.close()
+        return p
+
+    def test_titles_priority_fallback_and_ttl_refresh(self):
+        now = [100.0]
+        cli_db = self._make_db("cli/conversation_summaries.db", [
+            ("c1", "", "CLI 첫 질문"),
+            ("c2", "", "CLI 미리보기"),
+        ])
+        app_db = self._make_db("app/conversation_summaries.db", [
+            ("c2", "앱에서 붙은 제목", "앱에서 붙은 제목"),
+        ])
+        titles = hr.AgyTitles([cli_db, app_db], ttl=15, clock=lambda: now[0])
+        self.assertEqual(titles.title("c1"), "CLI 첫 질문")
+        self.assertEqual(titles.title("c2"), "앱에서 붙은 제목")
+        self.assertIsNone(titles.title("missing"))
+        # 제목이 바뀌어도 ttl 안에서는 캐시, 지나면 반영
+        self._make_db("app/conversation_summaries.db", [("c2", "바뀐 제목", "바뀐 제목")])
+        st = os.stat(app_db)
+        os.utime(app_db, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self.assertEqual(titles.title("c2"), "앱에서 붙은 제목")
+        now[0] += 16
+        self.assertEqual(titles.title("c2"), "바뀐 제목")
+
+    def test_broken_or_missing_db_returns_none(self):
+        bad = os.path.join(self.tmp, "bad.db")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write("not a sqlite file")
+        titles = hr.AgyTitles([os.path.join(self.tmp, "missing.db"), bad])
+        self.assertIsNone(titles.title("c1"))
+
+    def test_compact_transcript_double_encoded_args_and_orphan_generic(self):
+        # transcript.jsonl: args 값이 JSON 문자열로 한 번 더 감싸져 있다 + 앞부분이 잘려 고아 GENERIC이 먼저 온 경우
+        lines = [
+            json.dumps({"step_index": 0, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "orphan"}),
+            json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "content": "확인해 볼게.",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"ls -la"',
+                                                                        "WaitMsBeforeAsync": "5000"}}]}),
+            json.dumps({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+                        "content": "Created At: 2026-11-29T23:08:16+09:00\nrunning in bg"}),
+        ]
+        turns, cut = hr.parse_transcript(lines, 50)
+        self.assertFalse(cut)
+        self.assertEqual(len(turns), 1)
+        parts = turns[0]["parts"]
+        self.assertEqual([p["kind"] for p in parts], ["text", "tool"])
+        self.assertEqual(parts[1]["input"]["CommandLine"], "ls -la")
+        self.assertEqual(parts[1]["input"]["WaitMsBeforeAsync"], 5000)
+        self.assertEqual(parts[1]["summary"], "ls -la")
+        self.assertEqual((parts[1]["state"], parts[1]["output"]), ("pending", "running in bg"))
 
 
 class AgyCommandTests(unittest.TestCase):
