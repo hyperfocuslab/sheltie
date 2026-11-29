@@ -133,7 +133,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.23"
+SERVER_VERSION = "1.0.24"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -8066,6 +8066,22 @@ class AgyTitles:
             return dict(self._sidebar), self._hidden
 
 
+def _hook_initial_status_ms(agent, tp, body, now):
+    """새로 등록된 훅 세션의 초기 status_ms: 서버 재시작·재연결 때 이미 본 세션이 안 본 점(파란 점)으로 바뀌지 않게
+    대화 기록 mtime 또는 wait 시작 시각을 우선 쓰고, 없을 때만 now를 쓴다."""
+    if agent != "opencode" and tp:
+        try:
+            ms = int(os.stat(tp).st_mtime * 1000)
+            if ms > 0:
+                return ms
+        except OSError:
+            pass
+    stamp = hook_wait_stamp(body)
+    if stamp and stamp[0] > 0:
+        return int(stamp[0] * 1000)
+    return int(now * 1000)
+
+
 class HookBackend:
     """훅 세션 저장소. Hc와 같은 ls/get 모양을 준다(read·keys·send는 MultiBackend가 거절한다)."""
 
@@ -8104,10 +8120,11 @@ class HookBackend:
             s = self.sessions.get(tid)
             new = s is None
             if new:
+                init_ms = _hook_initial_status_ms(agent, tp, body, now)
                 s = self.sessions[tid] = {
                     "tid": tid, "session_id": body.get("session_id"), "agent": agent, "cwd": cwd,
                     "name": (os.path.basename(cwd.rstrip("/\\")) or cwd) if cwd else None,
-                    "transcript": tp, "base": {"state": "idle", "app": HOOK_APPS[agent]}, "status_ms": int(now * 1000),
+                    "transcript": tp, "base": {"state": "idle", "app": HOOK_APPS[agent]}, "status_ms": init_ms,
                     "turn": 0, "holds": [], "seen": now,
                     "waiter": None, "inbox": [], "wake_ready": False}
             s["seen"] = now

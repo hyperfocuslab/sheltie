@@ -88,6 +88,32 @@ class WakeServerTests(WakeBase):
         self.assertEqual(self.send("이어서 해"), (200, {"ok": True, "queued": False}))
         self.assertEqual(self.done(box), (200, {"text": "이어서 해"}))
         self.assertEqual(self.status(TID)["state"], "working")  # 깨어나 턴을 시작한다
+
+    def test_reconnect_preserves_transcript_mtime_for_status_ms(self):
+        tp = os.path.join(self.home, ".claude", "projects", "p", "sess.jsonl")
+        os.makedirs(os.path.dirname(tp), exist_ok=True)
+        with open(tp, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        past = time.time() - 7200
+        os.utime(tp, (past, past))
+        box = self.wait_bg(self.stop_body(transcript_path=tp, sheltie_wait={"started": past + 100, "pid": 1234}))
+        self.attached()
+        terms = {t["id"]: t for t in self.req("GET", "/api/terminals")[1]["terminals"]}
+        self.assertEqual(terms[TID]["status_ms"], int(past * 1000))
+        self.app.hooks.end_waiter(TID, "x")
+        self.done(box)
+
+        # 기록 파일이 없으면 sheltie_wait.started를 쓴다
+        tid2 = "h000000000002"
+        sid2 = "00000000-0000-4000-8000-000000000002"
+        started = time.time() - 3600
+        box2 = self.wait_bg(self.stop_body(session_id=sid2, transcript_path="",
+                                           sheltie_wait={"started": started, "pid": 1235}))
+        self.attached(tid2)
+        terms2 = {t["id"]: t for t in self.req("GET", "/api/terminals")[1]["terminals"]}
+        self.assertEqual(terms2[tid2]["status_ms"], int(started * 1000))
+        self.app.hooks.end_waiter(tid2, "x")
+        self.done(box2)
         self.assertEqual(self.app.hooks.pending(TID), [])
 
     def test_risky1_send_without_waiter_queued_then_delivered_after_stop(self):
