@@ -103,6 +103,23 @@ class HookBackgroundTests(hw.WakeBase):
         self.assertEqual(self.state(), "done")
         self.assertEqual(cats(self.pusher.payloads), ["HR_DONE"])
 
+    def test_wake_turn_without_prompt_stays_working(self):
+        # 2.1.331 실측: 완료 알림으로 깨어난 턴은 UserPromptSubmit 없이 돈다. 기록이 늘어나는 동안은 working
+        self.ups("고쳐줘", "p1")
+        self.stop("p1", [shell("b1")])
+        self.append(note_line("b1"))
+        for _ in range(4):
+            self.tick(hr.HOOK_BG_GRACE_SEC - 5)
+            self.append(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": []}}) + "\n")
+        self.tick(1)
+        self.assertEqual(self.state(), "working")
+        self.assertEqual(cats(self.pusher.payloads), [])
+        self.stop("p2")  # 깨어난 턴의 Stop: 빈 목록
+        self.assertEqual(self.state(), "done")
+        self.assertEqual(cats(self.pusher.payloads), ["HR_DONE"])
+        self.tick(hr.HOOK_BG_GRACE_SEC + 1)
+        self.assertEqual(cats(self.pusher.payloads), ["HR_DONE"])
+
     def test_wake_turn_stop_ends_background(self):
         # 보통 경로: 작업이 끝나면 Claude가 깨어나 턴을 돌고, 그 Stop이 빈 background_tasks를 준다
         self.ups("고쳐줘", "p1")

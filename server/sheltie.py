@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.18"
+SERVER_VERSION = "1.0.19"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -6920,7 +6920,9 @@ HOOK_WAIT_STAMP_KEY = "sheltie_wait"
 HOOK_BG_SKIP_TYPES = ("monitor",)
 HOOK_BG_END_STATUSES = ("completed", "failed", "killed", "stopped")
 HOOK_BG_MAX_TASKS = 200
-HOOK_BG_GRACE_SEC = 20        # 완료 기록을 본 뒤 깨어난 턴이 시작할 틈. 그 안에 턴이 시작하면 그 턴의 Stop을 기다린다
+# 남은 작업이 모두 끝난 뒤 대화 기록이 이만큼 멈춰 있으면 done. 완료 알림으로 깨어난 턴은 UserPromptSubmit 없이
+# 바로 돈다(2.1.331 실측): 그 턴이 기록을 쓰는 동안은 working으로 두고 보통은 그 턴의 Stop(빈 목록)이 done을 만든다.
+HOOK_BG_GRACE_SEC = 45
 HOOK_BG_MAX_SEC = 6 * 3600    # 완료 기록 없이 이만큼 지나면 working을 거둔다(알림이 끝내 오지 않는 경우)
 HOOK_BG_READ_MAX = 4 * 1024 * 1024  # 한 번에 읽을 대화 기록 늘어난 부분 상한
 HOOK_BG_NOTE_RE = re.compile(r"<task-id>([A-Za-z0-9_-]{1,64})</task-id>")
@@ -7588,7 +7590,8 @@ class HookBackend:
                 ids -= done
             empty_at = None
             if not ids:
-                empty_at = bg["empty_at"] if bg["empty_at"] is not None else now
+                grew = off != bg["off"]
+                empty_at = now if grew or bg["empty_at"] is None else bg["empty_at"]
                 if now - empty_at >= HOOK_BG_GRACE_SEC:
                     reason = "done"
             if reason is None and bg["pid"] is not None and self.proc_alive(bg["pid"]) is False:
