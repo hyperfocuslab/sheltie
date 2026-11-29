@@ -92,6 +92,24 @@ class PreviewApiTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def test_last_text_beyond_tail_window(self):
+        hr._preview_by_file.clear()
+        self.path = os.path.join(self.tmp, "big.jsonl")
+        # 진행 중: 끝부분이 큰 도구 결과뿐이라 마지막 말이 기본 창(256KB) 밖에 있다.
+        big = json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a",
+                                                                   "content": "x" * 3000}]}})
+        tool = asst({"type": "tool_use", "id": "a", "name": "Bash", "input": {}})
+        lines = [asst(text("옛 말 첫 줄")), "", tool] + [big, tool] * 150
+        n = len("\n".join(lines))
+        self.assertGreater(n, hr.PREVIEW_TAIL)
+        with open(self.path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        self.assertEqual(hr.preview_for_path(self.path), "옛 말 첫 줄")
+        # 파일이 더 커져도(새 도구 호출만) 이전 값을 유지한다.
+        with open(self.path, "a") as f:
+            f.write(tool + "\n")
+        self.assertEqual(hr.preview_for_path(self.path), "옛 말 첫 줄")
+
     def test_terminals_preview_fields(self):
         app, hc, _ = make_app(self.tmp)
         hc.add("t1", st("done"))

@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.15"
+SERVER_VERSION = "1.0.16"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -5174,11 +5174,19 @@ def preview_for_path(path):
     hit = _preview_by_file.get(path)
     if hit and hit[0] == key:
         return hit[1]
-    try:
-        data = read_regular_file(path, PREVIEW_TAIL, tail=True)
-    except OSError:
-        return None
-    pv = preview_from_lines(data.decode("utf-8", "replace").split("\n"))
+    pv = None
+    # 진행 중에는 끝부분이 도구 호출·큰 도구 결과뿐이라 마지막 말이 256KB 밖에 있을 수 있다.
+    # 이전에 구한 값이 있으면 그것을 쓰고(파일이 커져도 마지막 말은 그대로일 때가 많다), 없으면 창을 넓혀 가며 찾는다.
+    for size in (PREVIEW_TAIL, PREVIEW_TAIL * 8, PREVIEW_TAIL * 32):
+        try:
+            data = read_regular_file(path, size, tail=True)
+        except OSError:
+            return None
+        pv = preview_from_lines(data.decode("utf-8", "replace").split("\n"))
+        if pv or st.st_size <= size:  # 찾았거나 파일 전체를 읽었다
+            break
+    if pv is None and hit:
+        pv = hit[1]
     if len(_preview_by_file) > 200:
         _preview_by_file.clear()
     _preview_by_file[path] = (key, pv)
