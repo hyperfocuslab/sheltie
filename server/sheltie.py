@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.14"
+SERVER_VERSION = "1.0.15"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -7266,6 +7266,9 @@ def desktop_sessions_dirs(home=None, env=None):
     return [os.path.join(base, "Claude", "claude-code-sessions")]
 
 
+DESKTOP_LOCAL_RE = re.compile(r"^local_[A-Za-z0-9-]{1,80}$")
+
+
 class DesktopTitles:
     """CLI 세션 id(훅 본문의 session_id) → 데스크톱 앱 사이드바 제목. 읽기만 한다.
     local_*.json의 cliSessionId·lastAssistantCliSessionId가 id, title이 제목. 파일은 mtime·크기가 바뀐 것만 다시 읽고
@@ -7276,8 +7279,9 @@ class DesktopTitles:
         self.ttl = ttl
         self.clock = clock
         self.lock = threading.Lock()
-        self._files = {}  # path → ((mtime_ns, size), [ids], title)
+        self._files = {}  # path → ((mtime_ns, size), [ids], title, local id)
         self._by_id = {}
+        self._by_local = {}  # "local_…"(앱 답의 세션 링크) → [CLI id], 최근 것 먼저
         self._at = None
 
     def _scan(self):
@@ -7320,30 +7324,52 @@ class DesktopTitles:
                     continue
                 title = meta.get("title")
                 title = " ".join(title.split())[:DESKTOP_TITLES_MAX] if isinstance(title, str) else ""
-                ids = [v for v in (meta.get("cliSessionId"), meta.get("lastAssistantCliSessionId"))
+                ids = [v for v in (meta.get("lastAssistantCliSessionId"), meta.get("cliSessionId"))
                        if isinstance(v, str) and v]
-                files[p] = (key, ids, title)
+                local = meta.get("sessionId")
+                if not (isinstance(local, str) and local.startswith("local_")):
+                    local = n[:-len(".json")]
+                files[p] = (key, ids, title, local)
         by_id = {}
+        by_local = {}
         # 같은 CLI id가 여러 파일에 있으면(포크 등) 최근에 바뀐 파일의 제목
-        for p, (key, ids, title) in sorted(files.items(), key=lambda kv: kv[1][0][0]):
+        for p, (key, ids, title, local) in sorted(files.items(), key=lambda kv: kv[1][0][0]):
             if title:
                 for i in ids:
                     by_id[i] = title
+            if ids:
+                by_local[local] = ids
         self._files = files
         self._by_id = by_id
+        self._by_local = by_local
+
+    def _refresh(self):
+        """잠금 안에서 부른다. ttl이 지났으면 다시 훑는다."""
+        now = self.clock()
+        if self._at is None or now - self._at >= self.ttl:
+            self._at = now
+            try:
+                self._scan()
+            except Exception:  # 앱 파일 모양이 바뀌어도 목록은 폴더 이름으로 계속 나와야 한다
+                log.warning("데스크톱 세션 제목 읽기 실패", exc_info=True)
 
     def title(self, session_id):
         if not isinstance(session_id, str) or not session_id:
             return None
         with self.lock:
-            now = self.clock()
-            if self._at is None or now - self._at >= self.ttl:
-                self._at = now
-                try:
-                    self._scan()
-                except Exception:  # 앱 파일 모양이 바뀌어도 목록은 폴더 이름으로 계속 나와야 한다
-                    log.warning("데스크톱 세션 제목 읽기 실패", exc_info=True)
+            self._refresh()
             return self._by_id.get(session_id)
+
+    def cli_ids(self, local_id, fresh=False):
+        """데스크톱 세션 id("local_…") → CLI 세션 id 목록(lastAssistantCliSessionId 먼저). 모르면 [].
+        fresh: ttl과 상관없이 다시 훑는다(방금 만든 세션의 링크)."""
+        if not isinstance(local_id, str) or not local_id.startswith("local_"):
+            return []
+        with self.lock:
+            if fresh:
+                self._at = None
+            self._refresh()
+            return list(self._by_local.get(local_id, []))
 
 
 class HookBackend:
@@ -9026,6 +9052,28 @@ class App:
             i["cwd_rel"] = self.cwd_rel(i.get("cwd"))
         return {"terminals": out}
 
+    def api_desktop_session(self, local_id):
+        """GET /api/desktop-sessions/<local_…>: 데스크톱 앱 답의 세션 링크([제목](#local_<uuid>)) → 지금 목록의 터미널 id.
+        {"terminal": "h…", "name": 목록 이름} 또는 그 세션이 목록에 없으면(보관·종료·모르는 id) {"terminal": null}. 앱 파일은 읽기만 한다."""
+        if not isinstance(local_id, str) or not DESKTOP_LOCAL_RE.match(local_id):
+            raise ApiError(400, "bad_id")
+        titles = getattr(self.hooks, "titles", None)
+        if titles is None:
+            return {"terminal": None}
+        try:
+            live = {t.get("address"): t.get("name") for t in self.hc.ls()}
+        except HcError:
+            raise ApiError(502, "hc_failed")
+        for fresh in (False, True):
+            ids = titles.cli_ids(local_id, fresh=fresh)
+            for cli in ids:
+                tid = hook_session_tid(cli)
+                if tid in live:
+                    return {"terminal": tid, "name": live[tid] if isinstance(live[tid], str) else None}
+            if ids:
+                break  # 파일은 찾았는데 세션이 목록에 없다: 다시 훑어도 같다
+        return {"terminal": None}
+
     def _read_screen(self, tid, n):
         try:
             r = self.hc.read(tid, n)
@@ -10047,6 +10095,7 @@ ROUTES = [
     ("GET", re.compile(r"^/api/terminals/([^/]+)/prompt$"), "prompt"),
     ("POST", re.compile(r"^/api/terminals/([^/]+)/prompt/answer$"), "prompt_answer"),
     ("GET", re.compile(r"^/api/terminals/([^/]+)/transcript$"), "transcript"),
+    ("GET", re.compile(r"^/api/desktop-sessions/([^/]+)$"), "desktop_session"),
     ("GET", re.compile(r"^/api/folders$"), "folders"),
     ("GET", re.compile(r"^/api/files$"), "files"),
     ("GET", re.compile(r"^/api/files/raw$"), "file_raw"),
@@ -10267,6 +10316,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     res = app.api_prompt_answer(tid, body)
                 elif name == "transcript":
                     res = app.api_transcript(tid, (query.get("limit") or [None])[0])
+                elif name == "desktop_session":
+                    res = app.api_desktop_session(tid)
                 elif name == "folders":
                     res = app.api_folders((query.get("path") or [""])[0])
                 elif name == "files":

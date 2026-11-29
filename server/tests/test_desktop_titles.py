@@ -114,5 +114,67 @@ class DesktopTitlesTest(unittest.TestCase):
         t = hr.DesktopTitles([os.path.join(self.root, "missing"), other], clock=self.clock)
         self.assertEqual(t.title("win-id"), "윈도우 세션")
 
+class DesktopSessionLinkTest(unittest.TestCase):
+    """GET /api/desktop-sessions/<local_…>: 데스크톱 앱 답의 [제목](#local_<uuid>) 링크 → 지금 목록의 터미널 id."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.org = os.path.join(self.root, "acct", "org")
+        os.makedirs(self.org)
+        cfg = dict(hr.DEFAULTS, token=base.TOKEN, _dir=self.root, _path=os.path.join(self.root, "config.json"),
+                   home=self.root)
+        self.app = hr.App(cfg, hr.Hc(""), hr.DeviceStore(os.path.join(self.root, "d.json")), base.FakePusher())
+        self.app.hooks.titles = hr.DesktopTitles(self.root, ttl=15, clock=Clock())
+
+    def write(self, local, **meta):
+        with open(os.path.join(self.org, "%s.json" % local), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+
+    def start(self, cli):
+        with open(os.path.join(base.FIX, "hooks", "claude-session-start-2.1.329.json"), encoding="utf-8") as f:
+            body = json.load(f)
+        body["session_id"] = cli
+        self.app.hook_event("claude", body)
+        return hr.hook_session_tid(cli)
+
+    def test_local_id_to_live_terminal(self):
+        local = "local_2504cb6c-3466-4d7a-9a3e-000000000001"
+        self.write(local, sessionId=local, cliSessionId="old-cli-0000-0001", lastAssistantCliSessionId=CLI, title="링크 세션")
+        tid = self.start(CLI)
+        self.assertEqual(self.app.api_desktop_session(local), {"terminal": tid, "name": "링크 세션"})
+
+    def test_first_cli_id_when_last_assistant_not_live(self):
+        local = "local_aaaa"
+        self.write(local, sessionId=local, cliSessionId=CLI, lastAssistantCliSessionId="gone-cli-0000-0002")
+        tid = self.start(CLI)
+        self.assertEqual(self.app.api_desktop_session(local)["terminal"], tid)
+
+    def test_new_file_found_without_waiting_ttl(self):
+        self.assertEqual(self.app.api_desktop_session("local_new"), {"terminal": None})  # 첫 훑기
+        self.write("local_new", sessionId="local_new", cliSessionId=CLI)
+        tid = self.start(CLI)
+        self.assertEqual(self.app.api_desktop_session("local_new")["terminal"], tid)
+
+    def test_not_in_list_or_unknown(self):
+        self.write("local_old", sessionId="local_old", cliSessionId=CLI, title="보관한 세션")
+        self.assertEqual(self.app.api_desktop_session("local_old"), {"terminal": None})
+        self.assertEqual(self.app.api_desktop_session("local_nobody"), {"terminal": None})
+
+    def test_bad_id(self):
+        for bad in ("", "t1", "local_", "local_../x", "h887cb1b3a97b"):
+            with self.subTest(bad=bad), self.assertRaises(hr.ApiError) as e:
+                self.app.api_desktop_session(bad)
+            self.assertEqual(e.exception.code, 400)
+
+    def test_no_titles(self):
+        self.app.hooks.titles = None
+        self.assertEqual(self.app.api_desktop_session("local_x"), {"terminal": None})
+
+    def test_route(self):
+        rx = [r for m, r, n in hr.ROUTES if n == "desktop_session"][0]
+        self.assertEqual(rx.match("/api/desktop-sessions/local_abc").group(1), "local_abc")
+
+
 if __name__ == "__main__":
     unittest.main()
