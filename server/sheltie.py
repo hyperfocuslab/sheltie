@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.19"
+SERVER_VERSION = "1.0.20"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -6466,6 +6466,7 @@ class Tracker:
         self.done_armed = {}
         self.claude_seen = {}
         self.names = {}
+        self.suggest = set()  # 막힘이 다음 단계 카드(wrap_up ask)인 터미널: 재알림 없음, 끝남 알림 몫을 쓴다
 
     def observe(self, tid, status, turn=None, name=None, initial=False):
         status = status or {}
@@ -6482,7 +6483,8 @@ class Tracker:
                 # 막힘이 풀렸거나 바뀌었다: 이전 막힘의 재알림 취소(새 막힘이면 아래에서 다시 잡는다)
                 self.reminders.cancel(tid)
             if state == "blocked":
-                pass
+                if tid in self.suggest and tid in self.done_gated:
+                    self.done_armed[tid] = False  # 이 말의 알림은 카드 알림 한 번으로(끝남 알림과 겹치지 않게)
             elif state == "done":
                 if turn is not None:
                     if self.done_turn.get(tid) == turn:
@@ -6508,7 +6510,7 @@ class Tracker:
         if state == "blocked" and self.prompt_for:
             prompt = self.prompt_for(tid)
         payload = build_payload(tid, name, state, status, prompt=prompt)
-        if state == "blocked" and self.reminders is not None:
+        if state == "blocked" and self.reminders is not None and tid not in self.suggest:
             self.reminders.start(tid, key, name)  # 첫 알림 발송 성공 여부와 상관없이 일정을 잡는다
         self.notify(payload)
         return payload
@@ -6516,6 +6518,13 @@ class Tracker:
     def mark_claude(self, tid, name):
         with self.lock:
             self.claude_seen[tid] = name
+
+    def set_suggest(self, tid, on):
+        with self.lock:
+            if on:
+                self.suggest.add(tid)
+            else:
+                self.suggest.discard(tid)
 
     def gate_done(self, tid):
         """이 터미널의 done 알림을 사용자 말 하나당 한 번으로 묶는다(사용자 말을 arm_done으로 알려 주는 터미널만)."""
@@ -6549,6 +6558,7 @@ class Tracker:
             self.done_turn.pop(tid, None)
             self.done_gated.discard(tid)
             self.done_armed.pop(tid, None)
+            self.suggest.discard(tid)
         if self.reminders is not None:
             self.reminders.cancel(tid)
 
@@ -6926,6 +6936,32 @@ HOOK_BG_GRACE_SEC = 45
 HOOK_BG_MAX_SEC = 6 * 3600    # 완료 기록 없이 이만큼 지나면 working을 거둔다(알림이 끝내 오지 않는 경우)
 HOOK_BG_READ_MAX = 4 * 1024 * 1024  # 한 번에 읽을 대화 기록 늘어난 부분 상한
 HOOK_BG_NOTE_RE = re.compile(r"<task-id>([A-Za-z0-9_-]{1,64})</task-id>")
+# 맥 앱 Code 세션이 턴 끝에 띄우는 다음 단계 카드(도구 {recap, ask, actions:[{label}]}, 2.1.331 실측). 훅으로 붙잡을 수는
+# 없고(PostToolUse로만 안다) 턴이 끝난 뒤 ask가 있으면 확인 요청(blocked)으로 보인다. 답은 폰 글(깨우기)로 전달한다.
+HOOK_WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
+HOOK_ASK_MAX_ACTIONS = 8
+
+
+def hook_ask_card(tool_input):
+    """wrap_up 입력 → {"ask", "prompt"} 또는 None(ask가 비었다). prompt는 질문 카드 모양(선택지 = actions 라벨 + 자유 입력)."""
+    inp = tool_input if isinstance(tool_input, dict) else {}
+    ask = inp.get("ask")
+    if not isinstance(ask, str) or not ask.strip():
+        return None
+    ask = ask.strip()[:1000]
+    labels = []
+    acts = inp.get("actions") if isinstance(inp.get("actions"), list) else []
+    for a in acts:
+        label = a.get("label") if isinstance(a, dict) else None
+        if isinstance(label, str) and label.strip() and "\n" not in label and label.strip() not in labels:
+            labels.append(label.strip()[:200])
+        if len(labels) >= HOOK_ASK_MAX_ACTIONS:
+            break
+    options = [(lb, None) for lb in labels] + [(HOOK_FREE_TEXT, None)]
+    p = _finish("question", None, ask, None, options, selected=0, free_text_index=len(labels))
+    return {"ask": ask, "labels": labels, "prompt": _hook_card_id(p, [inp], secrets.token_hex(8))}
+
+
 # hook 하위 명령이 Stop 본문에 넣는 자기 부모 pid(Claude 프로세스). 서버는 이 pid가 사라지면 남은 작업도 끝난 것으로 본다.
 HOOK_PPID_KEY = "sheltie_ppid"
 
@@ -7566,6 +7602,52 @@ class HookBackend:
                     off = 0
             s["bg"] = {"ids": set(ids), "pid": pid, "since": self.wall(), "off": off, "empty_at": None}
 
+    def post_tool(self, tid, tool_name, tool_input):
+        """메인 스레드의 도구 실행 끝(PostToolUse). 새 활동이니 지난 턴의 다음 단계 카드는 내리고, 턴이 끝난 상태였으면
+        working으로 바꾼다. wrap_up이면 이 턴의 카드를
+        기억한다(Stop 때 보인다). 반환: 보이는 상태가 바뀌었는지."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return False
+            changed = s.get("ask_card") is not None
+            s["ask_card"] = None
+            if s["base"].get("state") == "done":
+                # Stop 뒤 메인 스레드의 도구: 프롬프트 없이 깨어난 턴(백그라운드 작업 알림 등, UserPromptSubmit이 없다)
+                s["base"] = {"state": "working", "app": s["base"]["app"]}
+                changed = True
+            if tool_name == HOOK_WRAP_UP_TOOL:
+                s["turn_ask"] = hook_ask_card(tool_input)
+            if changed:
+                s["status_ms"] = int(self.wall() * 1000)
+            return changed
+
+    def end_turn_ask(self, tid):
+        """Stop: 이 턴의 wrap_up 카드(ask가 있는 것)를 보인다. 없으면 지난 카드도 내린다."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return
+            s["ask_card"] = s.pop("turn_ask", None)
+
+    def clear_ask(self, tid):
+        """사용자가 답했다(PC 프롬프트·폰 글)·새 턴·세션 다시 시작: 카드를 내린다. 내렸으면 True."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return False
+            s.pop("turn_ask", None)
+            if s.get("ask_card") is None:
+                return False
+            s["ask_card"] = None
+            s["status_ms"] = int(self.wall() * 1000)
+            return True
+
+    def ask_card(self, tid):
+        with self.lock:
+            s = self.sessions.get(tid)
+            return s.get("ask_card") if s else None
+
     def clear_bg(self, tid):
         """세션을 다시 시작했다: 지난 프로세스의 백그라운드 작업은 없다. 지웠으면 True."""
         with self.lock:
@@ -7693,7 +7775,11 @@ class HookBackend:
 
     def current_prompt(self, tid):
         h = self.active(tid)
-        return h.prompt() if h else None
+        if h:
+            return h.prompt()
+        card = self.ask_card(tid)
+        # 다음 단계 카드는 폰 글로 답한다: 글을 보낼 수 없는 세션이면 카드 없이(앱이 열어 PC에서 답하게)
+        return card["prompt"] if card and self.wake_ready(tid) else None
 
     def advance_question(self, hold, question, value):
         """질문 하나 답. 남은 질문이 있으면 False, 다 답했으면 True. 그사이 풀렸으면 ApiError."""
@@ -7812,6 +7898,8 @@ class HookBackend:
     def _status(self, s):
         if s["holds"]:
             return dict(s["holds"][0].status)
+        if s.get("ask_card") and s["base"].get("state") == "done":
+            return {"state": "blocked", "kind": "question", "msg": s["ask_card"]["ask"][:200], "app": s["base"]["app"]}
         if s["base"].get("state") == "done" and s.get("bg"):
             # 턴은 끝났지만 백그라운드 작업이 남았다: 진행 중으로 보인다(폰 글 전달은 base로 판정해 막지 않는다)
             return {"state": "working", "app": s["base"]["app"]}
@@ -8798,7 +8886,9 @@ class App:
 
     def update_busy(self):
         """자동 업데이트를 미룰까: 승인·질문을 기다리는 터미널이나 붙잡힌 훅 요청이 있다."""
-        if self.tracker.blocked_items():
+        with self.tracker.lock:
+            quiet = set(self.tracker.suggest)
+        if any(tid not in quiet for tid, _, _ in self.tracker.blocked_items()):
             return True
         with self.hooks.lock:
             return any(h.state == "waiting" for s in self.hooks.sessions.values() for h in s["holds"])
@@ -8838,6 +8928,11 @@ class App:
             if agent == "claude" and self.hooks.release_tool(tid, body.get("tool_name"), body.get("tool_input")):
                 log.info("훅 붙잡기 풀림 %s (%s %s: PC에서 답함)", tid, ev, body.get("tool_name"))
                 self._hook_observe(tid)
+            # 서브에이전트(agent_id)의 도구는 메인 턴의 활동이 아니다(백그라운드로 돌 수 있다)
+            if agent == "claude" and not body.get("agent_id") and self.hooks.has(tid) and \
+                    self.hooks.post_tool(tid, body.get("tool_name"), body.get("tool_input")):
+                log.info("훅 새 활동 %s (%s): 다음 단계 카드 내림·진행 중", tid, body.get("tool_name"))
+                self._hook_observe(tid)
             return None
         if self.hooks.has(tid) and self.hooks.get(tid)["agent"] != agent:
             raise ApiError(409, "agent_mismatch")
@@ -8857,6 +8952,7 @@ class App:
             # PC에서 새 프롬프트: 지난 Stop의 대기자(hook-wait)는 끝낸다. 그 프로세스가 아직 깨우기로 듣는지 모르니
             # 거기에 주지 않고, 이번 턴의 Stop이 새 대기자를 띄우면 그때 전달한다.
             self.hooks.end_waiter(tid, "new_turn")
+            self.hooks.clear_ask(tid)
             self.hooks.set_base(tid, "working")
             if hook_prompt_is_user(body.get("prompt")):
                 self.tracker.arm_done(tid)  # 사용자 말: 이 말 뒤 첫 끝남을 알린다(자동으로 깨운 프롬프트는 알리지 않는다)
@@ -8873,6 +8969,7 @@ class App:
             # 남은 백그라운드 작업이 있으면 done 대신 working으로 보이고 끝남 알림도 작업이 끝날 때로 미룬다
             bg = hook_bg_tasks(body) if agent == "claude" else None
             self.hooks.set_bg(tid, bg, body.get(HOOK_PPID_KEY))
+            self.hooks.end_turn_ask(tid)
             if bg:
                 log.info("훅 턴 끝, 백그라운드 작업 남음 %s: %s", tid, ",".join(sorted(bg))[:200])
             self.hooks.set_base(tid, "done", new_turn=True)
@@ -8880,9 +8977,11 @@ class App:
             return None
         if ev == "SessionStart":
             # 새로 띄웠거나 이어 열었다(압축·clear는 같은 프로세스): 지난 프로세스의 백그라운드 작업은 없다
-            if body.get("source") in ("startup", "resume") and self.hooks.clear_bg(tid):
-                log.info("훅 백그라운드 작업 거둠 %s (세션 다시 시작)", tid)
-                self._hook_observe(tid)
+            if body.get("source") in ("startup", "resume"):
+                bg, ask = self.hooks.clear_bg(tid), self.hooks.clear_ask(tid)
+                if bg or ask:
+                    log.info("훅 백그라운드 작업·다음 단계 카드 거둠 %s (세션 다시 시작)", tid)
+                    self._hook_observe(tid)
             return None
         tool = body.get("tool_name")
         if ev == "PermissionRequest":
@@ -8962,6 +9061,7 @@ class App:
             log.info("폰 글 전달 실패 %s: 다시 줄에 넣음", tid)
             return HOOK_NO_REPLY
         item["done"].set()
+        self.hooks.clear_ask(tid)
         # 세션이 깨어나 이 글로 턴을 시작한다(UserPromptSubmit이 오지 않을 수 있다): 다음 Stop까지 작업 중.
         # 폰에서 보낸 글은 사용자 말이다: 이 턴의 끝남을 알린다.
         self.hooks.set_base(tid, "working")
@@ -8983,6 +9083,7 @@ class App:
                     self.tracker.mark_claude(tid, info["name"])
                 if info["agent"] in HOOK_DONE_GATE_AGENTS:
                     self.tracker.gate_done(tid)
+                self.tracker.set_suggest(tid, self.hooks.ask_card(tid) is not None)
                 self._agent_kinds[tid] = info["agent"]
                 self.tracker.observe(tid, info["status"], turn=info["turn"], name=info["name"])
             self._detected = None
@@ -9102,6 +9203,8 @@ class App:
 
     def hook_prompt_answer(self, tid, pid, oi, ois, text):
         """카드 답(선택지·복수 선택·자유 입력). 검사는 api_prompt_answer가 이미 했다."""
+        if self.hooks.active(tid) is None and self.hooks.ask_card(tid) is not None:
+            return self._hook_ask_answer(tid, pid, oi, ois, text)
         with self.term_lock(tid):
             hold, p = self._hook_active(tid, pid)
             n = len(p["options"])
@@ -9153,6 +9256,28 @@ class App:
                 else:
                     result = hold.allow()
             self._hook_decide(tid, hold, result)
+        return {"ok": True}
+
+    def _hook_ask_answer(self, tid, pid, oi, ois, text):
+        """다음 단계 카드 답: 고른 라벨이나 친 글을 폰 글로 보낸다(전달되면 카드가 내려간다)."""
+        p = self.hooks.current_prompt(tid)
+        if p is None:
+            raise ApiError(409, "unsupported")  # 글을 보낼 수 없는 세션: PC에서 답한다
+        if p["id"] != pid:
+            raise ApiError(409, "prompt_changed", prompt=p)
+        free = p["free_text_index"]
+        if text is not None:
+            value = text
+        elif ois is not None:
+            raise ApiError(400, "not_multi_select")
+        elif not 0 <= oi < len(p["options"]):
+            raise ApiError(400, "bad_option")
+        elif oi == free:
+            raise ApiError(400, "needs_text")
+        else:
+            value = p["options"][oi]["label"]
+        self._hook_send(tid, value)
+        log.info("다음 단계 카드 답 %s", tid)
         return {"ok": True}
 
     def _hook_record(self, tid):
