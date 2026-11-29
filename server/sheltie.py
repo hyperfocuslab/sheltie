@@ -40,6 +40,7 @@ Windows(Python 3.9+, 표준 라이브러리만): 같은 파일 하나로 돈다.
   APNs 직접 모드(curl·openssl)는 지원하지 않는다: 푸시는 중계 모드만 쓴다.
 """
 import base64
+from datetime import datetime
 import hashlib
 import hmac
 import http.client
@@ -132,7 +133,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.22"
+SERVER_VERSION = "1.0.23"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -7798,6 +7799,74 @@ class DesktopTitles:
             return list(self._by_local.get(local_id, []))
 
 
+AGY_SIDEBAR_TTL = 3.0
+AGY_ARCHIVED_RE = re.compile(r"\barchived\s*:\s*true\b")
+
+
+def _pid_alive(pid):
+    """프로세스 pid가 지금 살아 있는가."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    if IS_WINDOWS:
+        return proc_create_filetime(pid) is not None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _agy_hub_alive(agy_dir, pid_alive=_pid_alive):
+    """~/.gemini/antigravity/daemon/hub_*.json 중 살아 있는 language_server 프로세스가 있는가."""
+    d = os.path.join(agy_dir, "daemon")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    for n in names:
+        if not (n.startswith("hub_") and n.endswith(".json")):
+            continue
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(meta, dict) and pid_alive(meta.get("pid")):
+            return True
+    return False
+
+
+def _agy_workspace_cwd(raw):
+    """conversation_summaries.workspace_uris JSON 배열 → 첫 file:// 경로, 없거나 잘못됐으면 None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        uris = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(uris, list) or not uris or not isinstance(uris[0], str) or not uris[0].startswith("file://"):
+        return None
+    u = urllib.parse.urlparse(uris[0])
+    path = urllib.request.url2pathname(urllib.parse.unquote(u.path))
+    if not path:
+        return None
+    trimmed = path.rstrip("/\\")
+    return trimmed or path
+
+
+def _agy_time_ms(raw, fallback_ms):
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return int(datetime.fromisoformat(raw.strip()).timestamp() * 1000)
+        except ValueError:
+            pass
+    return fallback_ms
+
+
 def agy_summary_dbs(home=None):
     """Antigravity 대화 요약 DB 경로(CLI 먼저, 앱 나중: 둘 다 있으면 앱 DB의 제목을 우선)."""
     home = home or os.path.expanduser("~")
@@ -7806,18 +7875,25 @@ def agy_summary_dbs(home=None):
 
 
 class AgyTitles:
-    """Antigravity conversationId → 대화 제목(conversation_summaries.db 읽기 전용).
-    title이 있으면 그것을, 비어 있으면(CLI 세션) preview 첫 줄을 쓴다. db·wal의 mtime·크기가 바뀐 것만 다시 읽고
-    ttl마다 한 번 확인한다. 파일이 없거나 못 읽으면 None(폴더 이름을 쓴다)."""
+    """Antigravity conversationId → 대화 제목 + 데스크톱 앱 사이드바 세션 목록(읽기 전용).
+    title이 있으면 그것을, 비어 있으면(CLI 세션) preview 첫 줄을 쓴다. agy_dir에 살아 있는 daemon/hub_*.json이 있으면
+    사이드바의 보관 안 된 최상위 앱 대화를 같이 내주어 서버 재시작 전·유휴 세션도 목록에 그대로 보인다."""
 
-    def __init__(self, paths, ttl=DESKTOP_TITLES_TTL, clock=time.monotonic):
+    def __init__(self, paths, agy_dir=None, ttl=AGY_SIDEBAR_TTL, clock=time.monotonic, pid_alive=_pid_alive):
         self.paths = [paths] if isinstance(paths, str) else list(paths)
+        self.agy_dir = agy_dir
         self.ttl = ttl
         self.clock = clock
+        self.pid_alive = pid_alive
         self.lock = threading.Lock()
-        self._db_state = {}  # path → [(mtime_ns, size) | None, …]
-        self._by_db = {}     # path → {cid: (explicit_title, text)}
+        self._db_state = {}   # path → [(mtime_ns, size) | None, …]
+        self._by_db = {}      # path → {cid: (explicit_title, text)}
         self._by_id = {}
+        self._ann_files = {}  # pbtxt path → ((mtime_ns, size), archived_bool)
+        self._sb_key = None
+        self._sidebar = {}    # tid → dict
+        self._desktop_tids = set()
+        self._hidden = frozenset()
         self._at = None
 
     @staticmethod
@@ -7837,6 +7913,97 @@ class AgyTitles:
             except OSError:
                 key.append(None)
         return tuple(key)
+
+    def _archived_annotations(self, ann_dir):
+        files = {}
+        archived = set()
+        try:
+            names = os.listdir(ann_dir)
+        except OSError:
+            self._ann_files = {}
+            return archived
+        for n in names:
+            if not n.endswith(".pbtxt"):
+                continue
+            cid = n[:-len(".pbtxt")]
+            p = os.path.join(ann_dir, n)
+            try:
+                st = os.stat(p, follow_symlinks=False)
+            except OSError:
+                continue
+            k = (st.st_mtime_ns, st.st_size)
+            old = self._ann_files.get(p)
+            if old is not None and old[0] == k:
+                is_arch = old[1]
+            else:
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as f:
+                        is_arch = bool(AGY_ARCHIVED_RE.search(f.read(65536)))
+                except OSError:
+                    is_arch = False
+            files[p] = (k, is_arch)
+            if is_arch:
+                archived.add(cid)
+        self._ann_files = files
+        return archived
+
+    def _scan_sidebar(self):
+        if not self.agy_dir:
+            return
+        alive = _agy_hub_alive(self.agy_dir, self.pid_alive)
+        app_db = os.path.join(self.agy_dir, "conversation_summaries.db")
+        ann_dir = os.path.join(self.agy_dir, "annotations")
+        archived = self._archived_annotations(ann_dir) if alive else set()
+        db_key = self._stat_key(app_db)
+        sb_key = (alive, db_key, frozenset(archived))
+        if self._sb_key == sb_key:
+            return
+        self._sb_key = sb_key
+        if db_key[0] is not None:
+            all_rows = _opencode_query(
+                app_db, "SELECT conversation_id FROM conversation_summaries WHERE source != 'CORTEX_TRAJECTORY_SOURCE_CLI'")
+            if all_rows is not None:
+                for (cid,) in all_rows:
+                    tid = hook_session_tid(cid)
+                    if tid:
+                        self._desktop_tids.add(tid)
+        if not alive or db_key[0] is None:
+            self._sidebar = {}
+            self._hidden = frozenset(self._desktop_tids)
+            return
+        fts_arch = _opencode_query(
+            app_db, "SELECT conversation_id FROM conversations_fts WHERE chunk_index = -1 AND archived != 0")
+        if fts_arch:
+            archived.update(cid for (cid,) in fts_arch if isinstance(cid, str))
+        rows = _opencode_query(
+            app_db,
+            "SELECT conversation_id, title, preview, step_count, workspace_uris, status, not_fully_idle, last_modified_time "
+            "FROM conversation_summaries "
+            "WHERE source != 'CORTEX_TRAJECTORY_SOURCE_CLI' AND parent_conversation_id = '' AND killed = 0 "
+            "ORDER BY last_modified_time DESC LIMIT 100")
+        if rows is None:
+            return  # 일시 오류·구 스키마면 이전 상태 유지
+        now_ms = int(time.time() * 1000)
+        sidebar = {}
+        for cid, title, preview, steps, ws_uris, status, not_idle, mtime in rows:
+            tid = hook_session_tid(cid)
+            if not tid:
+                continue
+            self._desktop_tids.add(tid)
+            if cid in archived:
+                continue
+            cwd = _agy_workspace_cwd(ws_uris)
+            folder = (os.path.basename(cwd.rstrip("/\\")) or cwd) if cwd else "agy"
+            name = self._clean(title) or self._clean(preview) or folder
+            running = status == "CASCADE_RUN_STATUS_RUNNING" or bool(not_idle)
+            step_n = int(steps) if isinstance(steps, int) and not isinstance(steps, bool) else 0
+            state = "working" if running else ("done" if step_n > 0 else "idle")
+            sidebar[tid] = {
+                "tid": tid, "session_id": cid, "cwd": cwd, "name": name,
+                "state": state, "status_ms": _agy_time_ms(mtime, now_ms), "turn": step_n,
+            }
+        self._sidebar = sidebar
+        self._hidden = frozenset(self._desktop_tids - set(sidebar))
 
     def _scan(self):
         changed = False
@@ -7864,15 +8031,15 @@ class AgyTitles:
                     if pv:
                         entries[cid] = (False, pv)
             self._by_db[p] = entries
-        if not changed:
-            return
-        merged = {}
-        for p in self.paths:
-            for cid, (explicit, text) in self._by_db.get(p, {}).items():
-                prev = merged.get(cid)
-                if prev is None or explicit or not prev[0]:
-                    merged[cid] = (explicit, text)
-        self._by_id = {cid: text for cid, (_, text) in merged.items()}
+        if changed:
+            merged = {}
+            for p in self.paths:
+                for cid, (explicit, text) in self._by_db.get(p, {}).items():
+                    prev = merged.get(cid)
+                    if prev is None or explicit or not prev[0]:
+                        merged[cid] = (explicit, text)
+            self._by_id = {cid: text for cid, (_, text) in merged.items()}
+        self._scan_sidebar()
 
     def _refresh(self):
         now = self.clock()
@@ -7881,7 +8048,7 @@ class AgyTitles:
             try:
                 self._scan()
             except Exception:  # DB 모양이 바뀌어도 목록은 폴더 이름으로 계속 나와야 한다
-                log.warning("Antigravity 세션 제목 읽기 실패", exc_info=True)
+                log.warning("Antigravity 세션 제목·목록 읽기 실패", exc_info=True)
 
     def title(self, session_id):
         if not isinstance(session_id, str) or not session_id:
@@ -7889,6 +8056,14 @@ class AgyTitles:
         with self.lock:
             self._refresh()
             return self._by_id.get(session_id)
+
+    def sidebar(self):
+        """(활성 사이드바 {tid: dict}, 숨길 데스크톱 세션 tid 집합)."""
+        if not self.agy_dir:
+            return {}, frozenset()
+        with self.lock:
+            self._refresh()
+            return dict(self._sidebar), self._hidden
 
 
 class HookBackend:
@@ -7902,9 +8077,18 @@ class HookBackend:
         self.sessions = {}
         self.proc_alive = claude_pid_alive  # pid → True/False/None(모름)
 
+    def _agy_sidebar(self):
+        return self.agy_titles.sidebar() if self.agy_titles is not None else ({}, frozenset())
+
     def has(self, tid):
+        if not isinstance(tid, str):
+            return False
+        sb, hidden = self._agy_sidebar()
         with self.lock:
-            return isinstance(tid, str) and tid in self.sessions
+            s = self.sessions.get(tid)
+            if s is not None:
+                return bool(s["holds"]) or tid not in hidden
+        return tid in sb
 
     def touch(self, tid, agent, body, home):
         """세션 등록·갱신. 끝난(시간 초과) 붙잡기는 PC에서 풀렸을 것이라 지운다. 반환: 새로 만들었는지."""
@@ -8254,11 +8438,16 @@ class HookBackend:
         return old
 
     def transcript(self, tid):
+        sb, hidden = self._agy_sidebar()
         with self.lock:
             s = self.sessions.get(tid)
-            return (s["session_id"], s["transcript"]) if s else (None, None)
+            if s is not None and (s["holds"] or tid not in hidden):
+                return (s["session_id"], s["transcript"])
+        if tid in sb:
+            return (sb[tid]["session_id"], None)
+        return (None, None)
 
-    def _status(self, s):
+    def _status(self, s, sb_entry=None):
         if s["holds"]:
             return dict(s["holds"][0].status)
         if s.get("ask_card") and s["base"].get("state") == "done":
@@ -8266,6 +8455,8 @@ class HookBackend:
         if s["base"].get("state") == "done" and s.get("bg"):
             # 턴은 끝났지만 백그라운드 작업이 남았다: 진행 중으로 보인다(폰 글 전달은 base로 판정해 막지 않는다)
             return {"state": "working", "app": s["base"]["app"]}
+        if sb_entry is not None and (s["base"].get("state") == "idle" or self.wall() - s["seen"] >= 5.0):
+            return {"state": sb_entry["state"], "app": s["base"]["app"]}
         return dict(s["base"])
 
     def _name(self, agent, session_id, folder):
@@ -8281,23 +8472,51 @@ class HookBackend:
         return folder
 
     def ls(self):
+        sb, hidden = self._agy_sidebar()
+        seen = set()
         with self.lock:
-            rows = [({"address": s["tid"], "name": s["name"], "cwd": s["cwd"], "agent": s["agent"], "state": "live",
-                      "turn": s["turn"]}, s["session_id"]) for s in self.sessions.values()]
+            rows = []
+            for s in self.sessions.values():
+                tid = s["tid"]
+                if not s["holds"] and tid in hidden:
+                    continue
+                seen.add(tid)
+                sb_entry = sb.get(tid)
+                cwd = s["cwd"] or (sb_entry["cwd"] if sb_entry else None)
+                name = s["name"] or (sb_entry["name"] if sb_entry else None)
+                rows.append(({"address": tid, "name": name, "cwd": cwd, "agent": s["agent"], "state": "live",
+                              "turn": s["turn"]}, s["session_id"]))
         for r, sid in rows:
             r["name"] = self._name(r["agent"], sid, r["name"])
-        return [r for r, _ in rows]
+        out = [r for r, _ in rows]
+        for tid, e in sb.items():
+            if tid not in seen:
+                out.append({"address": tid, "name": e["name"], "cwd": e["cwd"], "agent": "agy", "state": "live",
+                            "turn": e["turn"]})
+        return out
 
     def get(self, tid):
+        sb, hidden = self._agy_sidebar()
         with self.lock:
             s = self.sessions.get(tid)
-            if s is None:
-                raise HcError("no hook session")
-            r = {"address": tid, "name": s["name"], "cwd": s["cwd"], "agent": s["agent"], "state": "live",
-                 "status": self._status(s), "status_ms": s["status_ms"], "title": None, "turn": s["turn"]}
-            sid = s["session_id"]
-        r["name"] = self._name(r["agent"], sid, r["name"])
-        return r
+            if s is not None and not (not s["holds"] and tid in hidden):
+                sb_entry = sb.get(tid)
+                cwd = s["cwd"] or (sb_entry["cwd"] if sb_entry else None)
+                name = s["name"] or (sb_entry["name"] if sb_entry else None)
+                r = {"address": tid, "name": name, "cwd": cwd, "agent": s["agent"], "state": "live",
+                     "status": self._status(s, sb_entry), "status_ms": s["status_ms"], "title": None, "turn": s["turn"]}
+                sid = s["session_id"]
+            else:
+                r = None
+        if r is not None:
+            r["name"] = self._name(r["agent"], sid, r["name"])
+            return r
+        e = sb.get(tid)
+        if e is None:
+            raise HcError("no hook session")
+        return {"address": tid, "name": e["name"], "cwd": e["cwd"], "agent": "agy", "state": "live",
+                "status": {"state": e["state"], "app": "agy"}, "status_ms": e["status_ms"],
+                "title": None, "turn": e["turn"]}
 
 
 class MultiBackend:
@@ -11874,8 +12093,10 @@ def build_app(cfg):
         pusher = RelayPusher(cfg, devices, push_log=push_log)
     else:
         pusher = ApnsPusher(cfg, devices, push_log=push_log)
+    home = cfg.get("home") or os.path.expanduser("~")
     hooks = HookBackend(titles=DesktopTitles(desktop_sessions_dirs()),
-                        agy_titles=AgyTitles(agy_summary_dbs(cfg.get("home"))))
+                        agy_titles=AgyTitles(agy_summary_dbs(home),
+                                             agy_dir=os.path.join(home, ".gemini", "antigravity")))
     return App(cfg, MultiBackend(Hc(cfg["hc_path"]), hooks), devices, pusher, push_log=push_log)
 
 

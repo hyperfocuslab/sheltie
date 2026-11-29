@@ -211,6 +211,109 @@ class AgyHookTests(hb.HookBase):
         h = {t["id"]: t for t in body["terminals"]}[TID]
         self.assertEqual(h["preview"], "반가워!")
 
+    def test_desktop_sidebar_sessions_listed_archived_and_quit(self):
+        agy_dir = os.path.join(self.home, ".gemini", "antigravity")
+        daemon_dir = os.path.join(agy_dir, "daemon")
+        ann_dir = os.path.join(agy_dir, "annotations")
+        os.makedirs(daemon_dir, exist_ok=True)
+        os.makedirs(ann_dir, exist_ok=True)
+        with open(os.path.join(daemon_dir, "hub_1.json"), "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid()}, f)
+
+        c_run = "6cf885b0-7143-4fed-89ee-f159d7c3ea17"
+        c_free = "fe20bd7f-c687-434c-8413-971e562f922c"
+        c_child = "11111111-1111-4111-8111-111111111111"
+        c_cli = "22222222-2222-4222-8222-222222222222"
+        c_arch = "33333333-3333-4333-8333-333333333333"
+
+        db = os.path.join(agy_dir, "conversation_summaries.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
+                    "preview TEXT NOT NULL DEFAULT '', step_count INTEGER NOT NULL DEFAULT 0, "
+                    "workspace_uris TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '', "
+                    "source TEXT NOT NULL DEFAULT '', parent_conversation_id TEXT NOT NULL DEFAULT '', "
+                    "not_fully_idle INTEGER NOT NULL DEFAULT 0, killed INTEGER NOT NULL DEFAULT 0, "
+                    "last_modified_time TEXT NOT NULL DEFAULT '')")
+        con.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (c_run, "상단바 메뉴 숨기기 요청", "상단바 메뉴 숨기기 요청", 4,
+                 '["file:///Users/me/hq-dashboard"]', "CASCADE_RUN_STATUS_RUNNING", "", "", 1, 0,
+                 "2026-11-29 16:27:39.385452+00:00"),
+                (c_free, "Global Rules Stop List Inquiry", "Global Rules Stop List Inquiry", 2,
+                 "", "CASCADE_RUN_STATUS_IDLE", "", "", 0, 0,
+                 "2026-11-29 13:57:29.732582+00:00"),
+                (c_child, "Subagent", "Subagent", 2,
+                 '["file:///Users/me/hq-dashboard"]', "CASCADE_RUN_STATUS_IDLE", "", c_run, 0, 0,
+                 "2026-11-29 16:00:00+00:00"),
+                (c_cli, "", "CLI one-off", 2,
+                 '["file:///Users/me/cli"]', "CASCADE_RUN_STATUS_IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "", 0, 0,
+                 "2026-11-28 10:00:00+00:00"),
+                (c_arch, "Archived Session", "Archived Session", 2,
+                 '["file:///Users/me/proj"]', "CASCADE_RUN_STATUS_IDLE", "", "", 0, 0,
+                 "2026-11-29 12:00:00+00:00"),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        with open(os.path.join(ann_dir, "%s.pbtxt" % c_arch), "w", encoding="utf-8") as f:
+            f.write('title:"Archived Session" archived:true')
+
+        self._write_agy_transcript("antigravity", c_run, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "<USER_REQUEST>\n메뉴 숨겨줘\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "content": "메뉴 숨기기 작업 중이야."},
+        ])
+        self._write_agy_transcript("antigravity", c_free, [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+             "content": "<USER_REQUEST>\n멈춤 목록 알려줘\n</USER_REQUEST>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "content": "멈춤 목록 정리야."},
+        ])
+
+        alive = [True]
+        now = [100.0]
+        self.app.hooks.agy_titles = hr.AgyTitles(
+            hr.agy_summary_dbs(self.home), agy_dir=agy_dir, ttl=3.0,
+            clock=lambda: now[0], pid_alive=lambda pid: alive[0] and pid == os.getpid(),
+        )
+        # 보관된 세션이 예전에 훅으로 등록돼 있었어도 사이드바에서 보관되면 숨겨진다
+        self.assertEqual(self.post("stop", conversationId=c_arch), (200, None))
+        self.pusher.payloads.clear()
+
+        code, body = self.req("GET", "/api/terminals")
+        self.assertEqual(code, 200)
+        by_id = {t["id"]: t for t in body["terminals"] if t.get("agent_kind") == "agy"}
+        t_run = hr.hook_session_tid(c_run)
+        t_free = hr.hook_session_tid(c_free)
+        self.assertEqual(set(by_id), {t_run, t_free})
+        self.assertEqual((by_id[t_run]["name"], by_id[t_run]["cwd"], by_id[t_run]["status"]["state"]),
+                         ("상단바 메뉴 숨기기 요청", "/Users/me/hq-dashboard", "working"))
+        self.assertEqual(by_id[t_run]["preview"], "메뉴 숨기기 작업 중이야.")
+        self.assertEqual((by_id[t_free]["name"], by_id[t_free]["cwd"], by_id[t_free]["status"]["state"]),
+                         ("Global Rules Stop List Inquiry", None, "done"))
+        self.assertEqual(by_id[t_free]["preview"], "멈춤 목록 정리야.")
+
+        # 훅 없이도 대화 보기 동작
+        code, tr = self.req("GET", "/api/terminals/%s/transcript?limit=50" % t_free)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(tr["turns"]), 2)
+        self.assertEqual(tr["turns"][1]["parts"][0]["text"], "멈춤 목록 정리야.")
+
+        # poll()이 사이드바 done 세션에 대해 가짜 푸시 알림을 보내지 않는다
+        self.app.poll(initial=False)
+        self.assertEqual(self.pusher.payloads, [])
+
+        # Antigravity 앱 종료 시 데스크톱 사이드바 세션이 목록에서 내려간다
+        alive[0] = False
+        now[0] += 5.0
+        code, body = self.req("GET", "/api/terminals")
+        self.assertEqual(code, 200)
+        self.assertEqual([t for t in body["terminals"] if t.get("agent_kind") == "agy"], [])
+
 
 class AgyTitlesAndParserTests(unittest.TestCase):
     def setUp(self):
