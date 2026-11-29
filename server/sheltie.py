@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.20"
+SERVER_VERSION = "1.0.21"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -3832,6 +3832,95 @@ def _parse_grok_transcript(recs, limit):
     return turns[-limit:] if limit else turns, cut
 
 
+# 대화 속 첨부(SendUserFile로 보낸 파일, 사용자가 붙인 이미지, Sheltie로 올린 첨부). 대화 기록에는
+# {"kind": "file", "ref", "name", "media": image|video|file, "caption"?} 파트로 넣고, 바이트는
+# GET /api/terminals/<id>/attachment?ref=가 그 대화 기록에 실제로 나온 ref만 내준다.
+# 옛 앱은 모르는 kind를 그냥 건너뛴다.
+ATTACH_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tiff", ".tif"}
+ATTACH_VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
+ATTACH_SEND_TOOLS = ("SendUserFile", "mcp__ccd_session__send_user_file")
+_UPLOAD_PATH_RE = re.compile(r"""(?:[A-Za-z]:)?[^\s"'`<>()]*[\\/]\.sheltie[\\/]uploads[\\/][^\s"'`<>()]+""")
+
+
+def attach_media(name):
+    ext = os.path.splitext(name)[1].lower()
+    return "image" if ext in ATTACH_IMAGE_EXT else "video" if ext in ATTACH_VIDEO_EXT else "file"
+
+
+def _attach_name(path):
+    return re.split(r"[\\/]", path.rstrip("/\\"))[-1] or path
+
+
+def _file_part(path, caption=None):
+    part = {"kind": "file", "ref": path, "name": _attach_name(path), "media": attach_media(path)}
+    if caption:
+        part["caption"] = _cap(caption)
+    return part
+
+
+def _inline_image_ref(c):
+    """user 줄의 base64 image 블록 → ref("img:" + sha256 앞 24자리). 모양이 다르면 None."""
+    src = c.get("source") if isinstance(c.get("source"), dict) else {}
+    data = src.get("data")
+    if src.get("type") != "base64" or not isinstance(data, str) or not data:
+        return None, None
+    ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}.get(src.get("media_type"),
+                                                                                              "png")
+    return "img:" + hashlib.sha256(data.encode("ascii", "replace")).hexdigest()[:24], ext
+
+
+def _send_file_parts(inp):
+    files = inp.get("files") if isinstance(inp.get("files"), list) else []
+    paths = [f for f in files if isinstance(f, str) and f.strip()]
+    cap = inp.get("caption") if isinstance(inp.get("caption"), str) and inp["caption"].strip() else None
+    return [_file_part(p, cap if i == 0 else None) for i, p in enumerate(paths)]
+
+
+def _upload_paths(text):
+    return [m.group(0) for m in _UPLOAD_PATH_RE.finditer(text)]
+
+
+def find_inline_image(lines, ref):
+    """대화 기록 줄들에서 ref에 맞는 사용자 이미지 블록 → (바이트, 확장자). 없으면 None."""
+    for line in lines:
+        if '"image"' not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for c in content if isinstance(content, list) else []:
+            if isinstance(c, dict) and c.get("type") == "image":
+                r, ext = _inline_image_ref(c)
+                if r == ref:
+                    try:
+                        return base64.b64decode(c["source"]["data"], validate=False), ext
+                    except (ValueError, TypeError):
+                        return None
+    return None
+
+
+def transcript_refs(turns):
+    return {p["ref"] for t in turns for p in t["parts"] if p.get("kind") == "file"}
+
+
+def open_attachment_path(path, home):
+    """대화 기록에 나온 첨부 파일 열기: 절대 경로, 홈 아래, ..·심볼릭 링크 없이(경로 어디에도), 일반 파일, FILE_MAX까지."""
+    if not isinstance(path, str) or not is_abs_path(path) or "\x00" in path:
+        raise ApiError(400, "bad_path")
+    if ".." in re.split(r"[\\/]", path):
+        raise ApiError(400, "bad_path")
+    norm = os.path.normpath(path)
+    if os.path.realpath(norm) != norm or rel_to_home(norm, home) is None:
+        raise ApiError(400, "bad_path")
+    if IS_WINDOWS and is_reparse_point(norm):
+        raise ApiError(400, "bad_path")
+    return _open_regular(norm)
+
+
+
 def parse_transcript(lines, limit=50):
     """Claude Code 세션 jsonl(또는 Codex rollout jsonl, Gemini chats jsonl, Copilot events.jsonl,
     Qwen chats jsonl, Grok updates.jsonl) 줄들 → (turns, 잘렸는지)."""
@@ -3889,6 +3978,7 @@ def parse_transcript(lines, limit=50):
                 t = _user_text(content)
                 if t:
                     parts.append({"kind": "text", "text": _cap(t)})
+                    parts.extend(_file_part(p) for p in _upload_paths(t))
             elif isinstance(content, list):
                 for c in content:
                     if not isinstance(c, dict):
@@ -3897,6 +3987,11 @@ def parse_transcript(lines, limit=50):
                         t = _user_text(c["text"])
                         if t:
                             parts.append({"kind": "text", "text": _cap(t)})
+                            parts.extend(_file_part(p) for p in _upload_paths(t))
+                    elif c.get("type") == "image":
+                        ref, ext = _inline_image_ref(c)
+                        if ref:
+                            parts.append({"kind": "file", "ref": ref, "name": "image.%s" % ext, "media": "image"})
                     elif c.get("type") == "tool_result":
                         t = tools.get(c.get("tool_use_id"))
                         if t is not None:
@@ -3922,6 +4017,8 @@ def parse_transcript(lines, limit=50):
                 if isinstance(c.get("id"), str):
                     tools[c["id"]] = t
                 parts.append(t)
+                if name in ATTACH_SEND_TOOLS:
+                    parts.extend(_send_file_parts(inp))
         if not parts:
             continue
         if turns and turns[-1]["role"] == "assistant":
@@ -5317,6 +5414,10 @@ def open_home_file(rel, home):
     p = resolve_home_file(rel, home)
     if IS_WINDOWS and is_reparse_point(p):
         raise ApiError(400, "bad_path")
+    return _open_regular(p)
+
+
+def _open_regular(p):
     try:
         # FIFO에서 멈추지 않게 O_NONBLOCK, 검사와 열기 사이에 링크로 바뀐 경우를 막으려고 O_NOFOLLOW
         fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -9612,6 +9713,37 @@ class App:
         return {"ok": True}
 
     # --- 대화 기록
+    def api_attachment(self, tid, ref):
+        """GET /api/terminals/<id>/attachment?ref=: 이 대화 기록(jsonl)에 첨부로 나온 ref만.
+        → ("fd", fd, 크기, 실제 경로) 또는 ("bytes", 바이트, 이름)."""
+        if not isinstance(ref, str) or not ref:
+            raise ApiError(400, "bad_ref")
+        if self.hooks.has(tid):
+            sid, path, sqlite = self._hook_record(tid)
+            if sqlite:
+                path = None
+        else:
+            info = self.require_claude(tid)
+            sid, path = find_agent_transcript(info, self.home, runner=self.runner)
+            if agent_spec(agent_kind(info)).get("read"):
+                path = None
+        if not path:
+            raise ApiError(404, "not_found")
+        try:
+            lines = read_regular_file(path, TRANSCRIPT_TAIL, tail=True).decode("utf-8", "replace").split("\n")
+        except OSError:
+            raise ApiError(404, "not_found")
+        turns, _ = parse_transcript(lines, 0)
+        if ref not in transcript_refs(turns):
+            raise ApiError(404, "not_found")
+        if ref.startswith("img:"):
+            found = find_inline_image(lines, ref)
+            if not found or len(found[0]) > FILE_MAX:
+                raise ApiError(404, "not_found")
+            return ("bytes", found[0], "image." + found[1])
+        fd, size, real = open_attachment_path(ref, self.home)
+        return ("fd", fd, size, real)
+
     def api_transcript(self, tid, limit):
         try:
             n = int(limit) if limit not in (None, "") else 50
@@ -10431,6 +10563,7 @@ ROUTES = [
     ("GET", re.compile(r"^/api/terminals/([^/]+)/prompt$"), "prompt"),
     ("POST", re.compile(r"^/api/terminals/([^/]+)/prompt/answer$"), "prompt_answer"),
     ("GET", re.compile(r"^/api/terminals/([^/]+)/transcript$"), "transcript"),
+    ("GET", re.compile(r"^/api/terminals/([^/]+)/attachment$"), "attachment"),
     ("GET", re.compile(r"^/api/desktop-sessions/([^/]+)$"), "desktop_session"),
     ("GET", re.compile(r"^/api/folders$"), "folders"),
     ("GET", re.compile(r"^/api/files$"), "files"),
@@ -10523,6 +10656,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         prev = self.connection.gettimeout()
         self.connection.settimeout(FILE_IO_TIMEOUT)
         return prev
+
+    def _reply_bytes(self, data, name):
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _reply_file(self, fd, size, real):
         """파일 바이트를 그대로. 여는 사이 파일이 줄면 연결을 끊어 앱이 덜 받은 것을 알게 한다.
@@ -10625,6 +10767,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if name == "file_raw":
                     fd, size, real = app.api_file_raw((query.get("path") or [""])[0])
                     return self._reply_file(fd, size, real)
+                if name == "attachment":
+                    res = app.api_attachment(urllib.parse.unquote(mt.group(1)), (query.get("ref") or [""])[0])
+                    if res[0] == "bytes":
+                        return self._reply_bytes(res[1], res[2])
+                    return self._reply_file(res[1], res[2], res[3])
                 body = self._body() if method in ("POST", "DELETE") else {}
                 tid = urllib.parse.unquote(mt.group(1)) if mt.groups() else None
                 if name == "health":
