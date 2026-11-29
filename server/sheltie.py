@@ -132,7 +132,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.16"
+SERVER_VERSION = "1.0.17"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -5990,12 +5990,15 @@ class DeviceStore:
         with self.lock:
             return self._load()
 
-    def add(self, token, env, relay_sig=None):
+    def add(self, token, env, relay_sig=None, reminders=True):
+        """reminders=False: 이 기기에는 다시 알림(5분·30분)을 보내지 않는다. 값이 없는 옛 앱은 켬."""
         with self.lock:
             devs = [d for d in self._load() if d["token"] != token]
             dev = {"token": token, "env": env, "added": int(time.time())}
             if relay_sig:
                 dev["relay_sig"] = relay_sig
+            if not reminders:
+                dev["reminders"] = False
             devs.append(dev)
             write_private(self.path, devs)
 
@@ -6025,6 +6028,11 @@ class DeviceStore:
                 write_private(self.path, keep)
                 return True
             return False
+
+
+def wants_reminders(device):
+    """기기가 다시 알림을 받는가. 앱이 끈 기기만 False로 저장된다(값 없음·옛 앱은 켬)."""
+    return device.get("reminders") is not False
 
 
 def device_id(token):
@@ -6211,6 +6219,8 @@ class ApnsPusher:
         sent = 0
         apns_ok = None  # APNs 기기가 있을 때만 확인한다(키 없음 경고도 그때 한 번)
         for d in self.devices.list():
+            if payload.get("reminder") and not wants_reminders(d):
+                continue  # 이 기기는 다시 알림을 껐다(처음 알림은 그대로 간다)
             if d.get("env") == FCM_ENV:
                 code, _ = self._deliver_fcm(d, payload, ttl)
             else:
@@ -9472,8 +9482,12 @@ class App:
         sig = body.get("relay_sig")
         if sig is not None and (not isinstance(sig, str) or not RELAY_SIG_RE.match(sig)):
             raise ApiError(400, "bad_relay_sig")
-        self.devices.add(tok, env, relay_sig=sig)
-        log.info("기기 등록 %s %s%s", short_token(tok), env, " (중계 서명 있음)" if sig else "")
+        rem = body.get("reminders", True)
+        if not isinstance(rem, bool):
+            raise ApiError(400, "bad_reminders")
+        self.devices.add(tok, env, relay_sig=sig, reminders=rem)
+        log.info("기기 등록 %s %s%s%s", short_token(tok), env, " (중계 서명 있음)" if sig else "",
+                 "" if rem else " (다시 알림 끔)")
         return {"ok": True}
 
     def api_delete_device(self, body):
@@ -9572,7 +9586,9 @@ class App:
         if did is not None:
             did = self._device_id_arg(did)
             e = self.push_log.device(did) or {}
-            res["device"] = {"id": did, "registered": any(device_id(d["token"]) == did for d in devs),
+            dev = next((d for d in devs if device_id(d["token"]) == did), None)
+            res["device"] = {"id": did, "registered": dev is not None,
+                             "reminders": wants_reminders(dev) if dev is not None else None,
                              "last_success_at": e.get("last_success_at"), "last_attempt_at": e.get("last_attempt_at"),
                              "last_error": e.get("last_error")}
         return res

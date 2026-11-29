@@ -395,7 +395,7 @@ class PushHttpTests(unittest.TestCase):
         self.app.devices.add(TOK_A, "sandbox", relay_sig=SIG)
         code, body = self.req("GET", "/api/push/status?device=" + did(TOK_A))
         self.assertEqual(code, 200)
-        self.assertEqual(body["device"], {"id": did(TOK_A), "registered": True, "last_success_at": None,
+        self.assertEqual(body["device"], {"id": did(TOK_A), "registered": True, "reminders": True, "last_success_at": None,
                                           "last_attempt_at": None, "last_error": None})
         code, body = self.req("GET", "/api/push/status?device=" + did(TOK_B).upper())
         self.assertEqual(body["device"]["id"], did(TOK_B))
