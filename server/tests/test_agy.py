@@ -518,15 +518,25 @@ class AgyPrintSendAndLaunchTests(hb.HookBase):
         os.chmod(p, 0o755)
         return p
 
+    def _touch_cli_db(self, cid=CID):
+        d = os.path.join(self.home, ".gemini", "antigravity-cli", "conversations")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, cid + ".db"), "wb") as f:
+            f.write(b"")
+
     def test_caps_and_send_resume(self):
         self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
         self.hook("agy", load("agy-stop-1.5.8.json", cwd=self.work))
-        # agy 미설치 시 send 불가
+        # agy 미설치 또는 antigravity-cli DB 없음(데스크톱 앱 전용 대화) 시 send 불가
         terms = self.req("GET", "/api/terminals")[1]["terminals"]
         agy_term = [t for t in terms if t["id"] == TID][0]
         self.assertEqual(agy_term["caps"], [])
         exe = self._install_agy()
         self.app.agent_catalog._cache = None
+        terms = self.req("GET", "/api/terminals")[1]["terminals"]
+        agy_term = [t for t in terms if t["id"] == TID][0]
+        self.assertEqual(agy_term["caps"], [])
+        self._touch_cli_db()
         terms = self.req("GET", "/api/terminals")[1]["terminals"]
         agy_term = [t for t in terms if t["id"] == TID][0]
         self.assertEqual(agy_term["caps"], ["send"])
@@ -548,6 +558,7 @@ class AgyPrintSendAndLaunchTests(hb.HookBase):
 
     def test_send_busy_and_failure_resets_done(self):
         self._install_agy()
+        self._touch_cli_db()
         self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
         self.hook("agy", load("agy-pre-invocation-1.5.8.json", cwd=self.work))
         # working 중이면 409 busy

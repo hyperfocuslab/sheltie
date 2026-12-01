@@ -8447,8 +8447,8 @@ class HookBackend:
             s = self.sessions.get(tid)
             return [i["text"] for i in s["inbox"]] if s else []
 
-    def agy_target(self, tid):
-        """agy 세션이면 (session_id, cwd), 아니면 None. 사이드바 전용 세션도 포함한다."""
+    def agy_target(self, tid, home=None):
+        """agy-cli 세션이면 (session_id, cwd), 아니면 None. 데스크톱 앱 전용 대화는 --resume이 못 찾는다."""
         if not isinstance(tid, str):
             return None
         sb, hidden = self._agy_sidebar()
@@ -8466,11 +8466,15 @@ class HookBackend:
             return None
         if not isinstance(cwd, str) or not os.path.isdir(cwd):
             return None
+        if home is not None:
+            db = os.path.join(home, ".gemini", "antigravity-cli", "conversations", sid + ".db")
+            if not os.path.isfile(db):
+                return None
         return sid, cwd
 
-    def begin_agy_send(self, tid):
+    def begin_agy_send(self, tid, home=None):
         """agy 이어 말하기 시작: 안 바쁘면 working으로 잠그고 (sid, cwd, None). 바쁘면 (None, None, 'busy')."""
-        target = self.agy_target(tid)
+        target = self.agy_target(tid, home=home)
         if target is None:
             return None, None, "unsupported"
         sid, cwd = target
@@ -10455,7 +10459,8 @@ class App:
     def _hook_can_send(self, tid):
         if self.hooks.wake_ready(tid):
             return True
-        return self.hooks.agy_target(tid) is not None and self.agent_catalog.executable("agy") is not None
+        return (self.hooks.agy_target(tid, home=self.home) is not None
+                and self.agent_catalog.executable("agy") is not None)
 
     def _drain_agy_proc(self, proc):
         try:
@@ -10531,11 +10536,11 @@ class App:
         """훅 세션에 글 보내기: agy는 agy -p --resume로, Claude는 hook-wait 줄에 넣어 깨운다."""
         with self.term_lock(tid):
             self.require_claude(tid)
-            if self.hooks.agy_target(tid) is not None:
+            if self.hooks.agy_target(tid, home=self.home) is not None:
                 exe = self.agent_catalog.executable("agy")
                 if not exe:
                     raise ApiError(409, "unsupported")
-                sid, cwd, err = self.hooks.begin_agy_send(tid)
+                sid, cwd, err = self.hooks.begin_agy_send(tid, home=self.home)
                 if err == "busy":
                     raise ApiError(409, "busy")
                 if err or not sid:
