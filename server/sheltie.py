@@ -10513,6 +10513,8 @@ class App:
         tid = hook_session_tid(box["cid"])
         if not tid:
             raise ApiError(502, "agy_failed")
+        self.hooks.touch(tid, "agy", {"session_id": box["cid"], "cwd": cwd}, self.home)
+        self.hooks.set_base(tid, "working")
         return tid
 
     def _agy_resume_bg(self, tid, exe, sid, cwd, text):
