@@ -8091,6 +8091,7 @@ class HookBackend:
         self.agy_titles = agy_titles  # AgyTitles 또는 None
         self.lock = threading.Lock()
         self.sessions = {}
+        self._agy_busy_tids = set()
         self.proc_alive = claude_pid_alive  # pid → True/False/None(모름)
 
     def _agy_sidebar(self):
@@ -8445,6 +8446,60 @@ class HookBackend:
         with self.lock:
             s = self.sessions.get(tid)
             return [i["text"] for i in s["inbox"]] if s else []
+
+    def agy_target(self, tid):
+        """agy 세션이면 (session_id, cwd), 아니면 None. 사이드바 전용 세션도 포함한다."""
+        if not isinstance(tid, str):
+            return None
+        sb, hidden = self._agy_sidebar()
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is not None and not (not s["holds"] and tid in hidden):
+                agent, sid = s["agent"], s["session_id"]
+                cwd = s["cwd"] or (sb[tid]["cwd"] if tid in sb else None)
+            else:
+                e = sb.get(tid)
+                if e is None:
+                    return None
+                agent, sid, cwd = "agy", e.get("session_id"), e.get("cwd")
+        if agent != "agy" or not isinstance(sid, str) or not AGY_CID_RE.match(sid):
+            return None
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            return None
+        return sid, cwd
+
+    def begin_agy_send(self, tid):
+        """agy 이어 말하기 시작: 안 바쁘면 working으로 잠그고 (sid, cwd, None). 바쁘면 (None, None, 'busy')."""
+        target = self.agy_target(tid)
+        if target is None:
+            return None, None, "unsupported"
+        sid, cwd = target
+        sb, _ = self._agy_sidebar()
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is not None:
+                if s["holds"] or s["base"].get("state") == "working" or s.get("agy_busy"):
+                    return None, None, "busy"
+                s["agy_busy"] = True
+                s["base"] = {"state": "working", "app": "agy"}
+                s["status_ms"] = int(self.wall() * 1000)
+            else:
+                e = sb.get(tid)
+                if (e and e.get("state") == "working") or tid in self._agy_busy_tids:
+                    return None, None, "busy"
+                self._agy_busy_tids.add(tid)
+        return sid, cwd, None
+
+    def end_agy_send(self, tid, reset_done=False):
+        with self.lock:
+            self._agy_busy_tids.discard(tid)
+            s = self.sessions.get(tid)
+            if s is None:
+                return
+            s["agy_busy"] = False
+            if reset_done and s["base"].get("state") == "working":
+                s["base"] = {"state": "done", "app": "agy"}
+                s["status_ms"] = int(self.wall() * 1000)
 
     def prune(self, max_idle=HOOK_STALE_SEC):
         cut = self.wall() - max_idle
@@ -9052,6 +9107,7 @@ class App:
         self._screen_waiters = 0
         self._pending = []
         self._detected = None
+        self._agy_popen = subprocess.Popen
         self.stop = threading.Event()
 
     def _notify(self, payload):
@@ -9977,7 +10033,7 @@ class App:
                     item["preview"] = (self._hook_preview(tid) if self.hooks.has(tid)
                                        else terminal_preview(info, self.home, self.runner))
             if self.hooks.has(tid):
-                item["caps"] = ["send"] if self.hooks.wake_ready(tid) else []
+                item["caps"] = ["send"] if self._hook_can_send(tid) else []
             else:
                 item["caps"] = list(HOOK_CAPS)
             out.append(item)
@@ -10339,6 +10395,15 @@ class App:
         agent = body.get("agent")
         if agent is None or agent == "claude":
             agent_id = "claude"
+        elif agent == "agy":
+            exe = self.agent_catalog.executable("agy")
+            if not exe:
+                raise ApiError(400, "not_installed")
+            if not prompt:
+                raise ApiError(400, "prompt_required")
+            tid = self._launch_agy_print(exe, p, prompt)
+            log.info("새 에이전트 %s (agy)", tid)
+            return {"id": tid}
         else:
             agent_id = agent
             argv = self.agent_catalog.launch_argv(agent_id, prompt)  # 400: unknown_agent·not_installed·prompt_unsupported
@@ -10387,11 +10452,97 @@ class App:
         log.info("send %s (%d자)", tid, len(text))
         return {"ok": True}
 
+    def _hook_can_send(self, tid):
+        if self.hooks.wake_ready(tid):
+            return True
+        return self.hooks.agy_target(tid) is not None and self.agent_catalog.executable("agy") is not None
+
+    def _drain_agy_proc(self, proc):
+        try:
+            if proc.stdout is not None:
+                for _ in proc.stdout:
+                    pass
+            if proc.stderr is not None:
+                err = proc.stderr.read()
+                if proc.wait() != 0 and err:
+                    log.warning("agy -p 종료(%s): %s", proc.returncode,
+                                err.decode("utf-8", errors="replace").strip()[:200])
+            else:
+                proc.wait()
+        except Exception:
+            log.warning("agy -p 정리 실패", exc_info=True)
+
+    def _launch_agy_print(self, exe, cwd, prompt):
+        """agy -p=<prompt>를 백그라운드로 띄우고 init 줄에서 conversation_id를 읽어 훅 tid를 반환한다."""
+        argv = [exe, "--output-format", "stream-json", "-p=" + prompt]
+        try:
+            proc = self._agy_popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            raise ApiError(502, "agy_failed", detail=str(e)[:200])
+        box = {}
+        ready = threading.Event()
+
+        def read_init():
+            try:
+                for raw in proc.stdout:
+                    try:
+                        ev = json.loads(raw.decode("utf-8", errors="replace"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    cid = ev.get("conversation_id") if isinstance(ev, dict) else None
+                    if isinstance(cid, str) and AGY_CID_RE.match(cid):
+                        box["cid"] = cid
+                        break
+            finally:
+                ready.set()
+                self._drain_agy_proc(proc)
+
+        threading.Thread(target=read_init, daemon=True).start()
+        if not ready.wait(10.0) or "cid" not in box:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            raise ApiError(502, "agy_failed")
+        tid = hook_session_tid(box["cid"])
+        if not tid:
+            raise ApiError(502, "agy_failed")
+        return tid
+
+    def _agy_resume_bg(self, tid, exe, sid, cwd, text):
+        argv = [exe, "--output-format", "stream-json", "--resume=" + sid, "-p=" + text]
+        ok = False
+        try:
+            proc = self._agy_popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            err = proc.stderr.read() if proc.stderr is not None else b""
+            rc = proc.wait()
+            ok = rc == 0
+            if not ok:
+                log.warning("agy --resume 실패 %s (rc=%s): %s", tid, rc,
+                            err.decode("utf-8", errors="replace").strip()[:200])
+        except Exception:
+            log.warning("agy --resume 실행 오류 %s", tid, exc_info=True)
+        finally:
+            self.hooks.end_agy_send(tid, reset_done=not ok)
+
     def _hook_send(self, tid, text):
-        """훅 세션에 글 보내기: 깨우기가 되는 세션(Claude, hook-wait가 붙은 적 있음)이면 줄에 넣는다.
-        잠깐 기다려 바로 전달됐으면 queued false, 아니면 true(다음 Stop 뒤 대기자에게 간다)."""
+        """훅 세션에 글 보내기: agy는 agy -p --resume로, Claude는 hook-wait 줄에 넣어 깨운다."""
         with self.term_lock(tid):
             self.require_claude(tid)
+            if self.hooks.agy_target(tid) is not None:
+                exe = self.agent_catalog.executable("agy")
+                if not exe:
+                    raise ApiError(409, "unsupported")
+                sid, cwd, err = self.hooks.begin_agy_send(tid)
+                if err == "busy":
+                    raise ApiError(409, "busy")
+                if err or not sid:
+                    raise ApiError(409, "unsupported")
+                threading.Thread(target=self._agy_resume_bg, args=(tid, exe, sid, cwd, text), daemon=True).start()
+                log.info("send %s (agy -p --resume, %d자)", tid, len(text))
+                return {"ok": True, "queued": False}
             if not self.hooks.wake_ready(tid):
                 raise ApiError(409, "unsupported")
             done = self.hooks.enqueue(tid, text)
@@ -10597,6 +10748,7 @@ AGENT_CATALOG = (
     ("copilot", "GitHub Copilot", "copilot", False),
     ("amp", "Amp", "amp", False),
     ("qwen", "Qwen Code", "qwen", False),
+    ("agy", "Antigravity", "agy", True),
 )
 AGENT_BY_ID = {a[0]: a for a in AGENT_CATALOG}
 AGENT_EXTRA_DIRS_MAC = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.bun/bin", "~/.npm-global/bin",

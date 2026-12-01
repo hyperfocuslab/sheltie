@@ -484,5 +484,98 @@ class AgyInstallTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.dirname(self.path)))
 
 
+class _FakeAgyProc:
+    def __init__(self, stdout_lines=(), stderr_bytes=b"", rc=0):
+        self.stdout = list(stdout_lines)
+        self._stderr_bytes = stderr_bytes
+        self.stderr = self
+        self.returncode = rc
+        self.terminated = False
+
+    def read(self):
+        return self._stderr_bytes
+
+    def wait(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+
+class AgyPrintSendAndLaunchTests(hb.HookBase):
+    def setUp(self):
+        super().setUp()
+        self.bin = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.bin, ignore_errors=True))
+        self.work = os.path.join(self.home, "proj")
+        os.makedirs(self.work, exist_ok=True)
+        self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
+
+    def _install_agy(self):
+        p = os.path.join(self.bin, "agy.exe" if os.name == "nt" else "agy")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(p, 0o755)
+        return p
+
+    def test_caps_and_send_resume(self):
+        self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
+        self.hook("agy", load("agy-stop-1.5.8.json", cwd=self.work))
+        # agy 미설치 시 send 불가
+        terms = self.req("GET", "/api/terminals")[1]["terminals"]
+        agy_term = [t for t in terms if t["id"] == TID][0]
+        self.assertEqual(agy_term["caps"], [])
+        exe = self._install_agy()
+        self.app.agent_catalog._cache = None
+        terms = self.req("GET", "/api/terminals")[1]["terminals"]
+        agy_term = [t for t in terms if t["id"] == TID][0]
+        self.assertEqual(agy_term["caps"], ["send"])
+
+        calls = []
+        done_ev = __import__("threading").Event()
+
+        def fake_popen(argv, **kw):
+            calls.append((argv, kw))
+            done_ev.set()
+            return _FakeAgyProc(rc=0)
+
+        self.app._agy_popen = fake_popen
+        code, res = self.req("POST", "/api/terminals/%s/send" % TID, {"text": "-flag 시작"})
+        self.assertEqual((code, res), (200, {"ok": True, "queued": False}))
+        self.assertTrue(done_ev.wait(2.0))
+        self.assertEqual(calls[0][0], [exe, "--output-format", "stream-json", "--resume=" + CID, "-p=-flag 시작"])
+        self.assertEqual(calls[0][1]["cwd"], self.work)
+
+    def test_send_busy_and_failure_resets_done(self):
+        self._install_agy()
+        self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
+        self.hook("agy", load("agy-pre-invocation-1.5.8.json", cwd=self.work))
+        # working 중이면 409 busy
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "hi"})[0], 409)
+        self.hook("agy", load("agy-stop-1.5.8.json", cwd=self.work))
+        # 실패 종료 시 working에서 done으로 복구
+        self.app._agy_popen = lambda argv, **kw: _FakeAgyProc(stderr_bytes=b"boom", rc=1)
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "hi"})[0], 200)
+        wait_for(lambda: self.status(TID)["state"] == "done")
+
+    def test_launch_new_agy_session(self):
+        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})[0], 400)
+        exe = self._install_agy()
+        self.app.agent_catalog._cache = None
+        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj"})[0], 400)
+        calls = []
+        init_line = json.dumps({"event": "init", "conversation_id": CID}).encode("utf-8") + b"\n"
+
+        def fake_popen(argv, **kw):
+            calls.append((argv, kw))
+            return _FakeAgyProc(stdout_lines=[init_line], rc=0)
+
+        self.app._agy_popen = fake_popen
+        code, res = self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})
+        self.assertEqual((code, res), (200, {"id": TID}))
+        self.assertEqual(calls[0][0], [exe, "--output-format", "stream-json", "-p=안녕"])
+        self.assertEqual(calls[0][1]["cwd"], os.path.realpath(self.work))
+
+
 if __name__ == "__main__":
     unittest.main()
