@@ -7121,7 +7121,7 @@ HOOK_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "Permis
 # Claude의 도구 실행 끝 이벤트(PostToolUse 성공, PostToolUseFailure 실패·중단): 붙잡힌 같은 요청이 PC에서 이미 승인돼
 # 실행됐다는 신호다. PC에서 "거절"하면 어떤 신호도 오지 않는다(실측 2.1.332: PermissionDenied는 자동 모드 분류기 전용).
 HOOK_TOOL_DONE_EVENTS = ("PostToolUse", "PostToolUseFailure")
-HOOK_ALWAYS_AGENTS = ("claude", "opencode")
+HOOK_ALWAYS_AGENTS = ("claude", "opencode", "agy")  # agy는 ACP 권한 요청에 allow_always가 있을 때만 always_perms가 생긴다
 # UserPromptSubmit에 사용자가 친 글(prompt)을 주는 에이전트: 끝남 알림을 사용자 말 하나당 한 번으로 묶는다.
 # OpenCode 플러그인의 UserPromptSubmit은 busy 상태에서 만든 것이라 글이 없다: 묶지 않는다.
 HOOK_DONE_GATE_AGENTS = ("claude", "codex", "qwen", "agy")
@@ -7334,6 +7334,16 @@ def hook_session_tid(session_id):
     return "h" + s if s else None
 
 
+def agy_tool_input(args):
+    """agy 도구 인자(CommandLine·Path·Content…) → Claude 훅 모양 tool_input(command·file_path·content…을 더한 사본)."""
+    args = args if isinstance(args, dict) else {}
+    inp = dict(args)
+    for k, v in AGY_ARG_KEYS.items():
+        if isinstance(args.get(k), str) and args[k]:
+            inp[v] = args[k]
+    return inp
+
+
 def agy_hook_body(raw):
     """agy 훅 본문 → Claude 훅 모양(hook_event_name·session_id·cwd·tool_name·tool_input·prompt). 쓰지 않는 이벤트는 None,
     세션을 알 수 없는 본문은 {}. PreInvocation은 턴마다 invocationNum 0으로 시작한다(Claude의 UserPromptSubmit),
@@ -7358,11 +7368,7 @@ def agy_hook_body(raw):
         out["hook_event_name"] = ev
     elif ev == "PreToolUse":
         tc = raw.get("toolCall") if isinstance(raw.get("toolCall"), dict) else {}
-        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-        inp = dict(args)
-        for k, v in AGY_ARG_KEYS.items():
-            if isinstance(args.get(k), str) and args[k]:
-                inp[v] = args[k]
+        inp = agy_tool_input(tc.get("args"))
         out.update({"hook_event_name": ev, "tool_name": tc.get("name") if isinstance(tc.get("name"), str) else "tool",
                     "tool_input": inp})
     else:
@@ -7528,7 +7534,7 @@ class HookHold:
 
     def allow(self, updated_input=None, perms=None):
         if self.agent == "agy":
-            return {"decision": "allow"}
+            return {"decision": "allow", "always": True} if perms else {"decision": "allow"}
         if self.event_name == "PreToolUse":
             out = {"hookEventName": "PreToolUse", "permissionDecision": "allow"}
             if updated_input is not None:
@@ -7605,6 +7611,25 @@ def hook_permission_hold(agent, body):
     status = {"state": "blocked", "kind": "permission", "msg": "approve %s" % tool, "app": HOOK_APPS[agent]}
     return HookHold(agent, "PermissionRequest", "permission", tool, inp, status,
                     [_hook_card_id(p, inp, nonce)], always_perms=perms)
+
+
+def acp_permission_hold(tool, inp, options, title=None):
+    """agy acp의 session/request_permission → 훅 승인 카드와 같은 모양의 붙잡기. allow_always 선택지가 있으면
+    "이 세션 동안 허용" 카드 선택지를 더한다(always_perms가 그 표시)."""
+    nonce = secrets.token_hex(8)
+    has_always = any(isinstance(o, dict) and o.get("kind") == "allow_always" for o in options)
+    opts = [("Yes", None)]
+    always = None
+    if has_always:
+        always = len(opts)
+        opts.append(("Yes, and don't ask again this session", None))
+    reject = len(opts)
+    opts.append(("No", None))
+    p = _finish("approval", AGY_HOOK_TITLES.get(tool) or title or tool, "Do you want to proceed?",
+                hook_tool_body(tool, inp), opts, selected=0, always_index=always, reject_index=reject)
+    status = {"state": "blocked", "kind": "permission", "msg": "approve %s" % tool, "app": HOOK_APPS["agy"]}
+    return HookHold("agy", "PermissionRequest", "permission", tool, inp, status, [_hook_card_id(p, inp, nonce)],
+                    always_perms=["session"] if has_always else None)
 
 
 def hook_question_hold(agent, body):
@@ -8494,6 +8519,17 @@ class HookBackend:
                 self._agy_busy_tids.add(tid)
         return sid, cwd, None
 
+    def claim_agy_turn(self, tid):
+        """ACP로 새 세션을 열 때: 방금 등록한 세션을 working으로 잠근다(대화 DB가 아직 없어 begin_agy_send를 못 쓴다)."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return False
+            s["agy_busy"] = True
+            s["base"] = {"state": "working", "app": "agy"}
+            s["status_ms"] = int(self.wall() * 1000)
+            return True
+
     def end_agy_send(self, tid, reset_done=False):
         with self.lock:
             self._agy_busy_tids.discard(tid)
@@ -8504,6 +8540,7 @@ class HookBackend:
             if reset_done and s["base"].get("state") == "working":
                 s["base"] = {"state": "done", "app": "agy"}
                 s["status_ms"] = int(self.wall() * 1000)
+                s["turn"] += 1  # Stop 훅 없이 끝난 턴(취소·훅 미설치)도 끝남 알림 판정이 새 턴으로 본다
 
     def prune(self, max_idle=HOOK_STALE_SEC):
         cut = self.wall() - max_idle
@@ -8593,6 +8630,417 @@ class HookBackend:
         return {"address": tid, "name": e["name"], "cwd": e["cwd"], "agent": "agy", "state": "live",
                 "status": {"state": e["state"], "app": "agy"}, "status_ms": e["status_ms"],
                 "title": None, "turn": e["turn"]}
+
+
+# ---------------------------------------------------------------- agy acp (Agent Client Protocol)
+#
+# 폰에서 시작하거나 이어 말하는 agy 세션은 `agy acp --process-per-session`(stdio JSON-RPC 2.0, 한 줄에 메시지 하나)으로
+# 돌린다(agy 1.5.22 실측). 세션마다 자식 프로세스 하나: initialize → session/new(새 대화) 또는 session/load(기존 대화)
+# → session/prompt(턴이 끝나야 응답: stopReason end_turn|cancelled). 도구 권한은 에이전트가 session/request_permission
+# 요청으로 묻고, 우리는 그것을 훅 승인과 같은 붙잡기(HookHold)로 만들어 폰 카드로 보인다. 멈춤은 session/cancel 알림.
+# acp를 모르는 agy는 폴백하지 않는다(시작·이어 말하기가 agy_failed로 끝난다).
+AGY_ACP_INIT_SEC = 30        # initialize·session/new·session/load 응답을 기다리는 상한(초)
+AGY_ACP_IDLE_SEC = 1800      # 턴이 끝나고 이 시간 안 쓰면 프로세스를 끈다(다음 글은 session/load로 다시 연다)
+AGY_ACP_PERM_SEC = 1800      # 폰이 권한 요청에 이 시간 동안 답이 없으면 거절로 돌려준다(헤드리스라 터미널 대화상자가 없다)
+ACP_METHOD_NOT_FOUND = -32601
+
+
+class AcpError(Exception):
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+class AcpConn:
+    """agy acp 자식 프로세스 하나와의 JSON-RPC 연결. 읽기 스레드가 응답을 요청에 맞추고, 에이전트가 보낸 요청은
+    on_request(conn, msg)를 새 스레드에서 불러 그 결과로 응답한다. 알림(session/update 등)은 쓰지 않는다."""
+
+    def __init__(self, proc, on_request, on_close):
+        self.proc = proc
+        self.on_request = on_request
+        self.on_close = on_close
+        self.tid = None
+        self.sid = None
+        self.closed = threading.Event()
+        self._wlock = threading.Lock()
+        self._plock = threading.Lock()
+        self._pending = {}
+        self._next = 0
+        threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True).start()
+        threading.Thread(target=self._err_loop, name="agy-acp-err", daemon=True).start()
+
+    def _write(self, obj):
+        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._wlock:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                raise AcpError("write failed")
+
+    def request(self, method, params, timeout=None):
+        """요청 하나를 보내고 result를 돌려준다. timeout None이면 연결이 끊길 때까지(session/prompt)."""
+        box = {"ev": threading.Event()}
+        with self._plock:
+            if self.closed.is_set():
+                raise AcpError("closed")
+            self._next += 1
+            rid = self._next
+            self._pending[rid] = box
+        try:
+            self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            end = None if timeout is None else time.monotonic() + timeout
+            while not box["ev"].wait(0.5):
+                if end is not None and time.monotonic() >= end:
+                    raise AcpError("timeout")
+        finally:
+            with self._plock:
+                self._pending.pop(rid, None)
+        if "error" in box:
+            e = box["error"] if isinstance(box["error"], dict) else {}
+            raise AcpError(str(e.get("message") or "error")[:200], e.get("code"))
+        res = box.get("result")
+        return res if isinstance(res, dict) else {}
+
+    def notify(self, method, params):
+        self._write({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _answer(self, msg):
+        try:
+            out = self.on_request(self, msg)
+        except Exception:  # noqa: BLE001
+            log.warning("agy acp 요청 처리 오류 %s", msg.get("method"), exc_info=True)
+            out = {"error": {"code": -32603, "message": "internal error"}}
+        try:
+            self._write(dict({"jsonrpc": "2.0", "id": msg.get("id")}, **out))
+        except AcpError:
+            pass
+
+    def _read_loop(self):
+        try:
+            for raw in self.proc.stdout:
+                try:
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if isinstance(msg.get("method"), str):
+                    if "id" in msg:
+                        threading.Thread(target=self._answer, args=(msg,), name="agy-acp-req", daemon=True).start()
+                    continue
+                with self._plock:
+                    box = self._pending.get(msg.get("id"))
+                if box is not None:
+                    if "error" in msg:
+                        box["error"] = msg["error"]
+                    else:
+                        box["result"] = msg.get("result")
+                    box["ev"].set()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._finish_close()
+
+    def _err_loop(self):
+        try:
+            for raw in self.proc.stderr:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    log.debug("agy acp stderr: %s", line[:200])
+        except (OSError, ValueError):
+            pass
+
+    def _finish_close(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
+        with self._plock:
+            pend = list(self._pending.values())
+        for box in pend:
+            box.setdefault("error", {"message": "connection closed"})
+            box["ev"].set()
+        try:
+            self.on_close(self)
+        except Exception:  # noqa: BLE001
+            log.warning("agy acp 닫힘 처리 오류", exc_info=True)
+
+    def close(self):
+        """프로세스를 끈다(stdin 닫기 → terminate → kill)."""
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.proc.terminate()
+            try:
+                self.proc.wait(3)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+        except OSError:
+            pass
+        self._finish_close()
+
+
+def acp_outcome(options, result):
+    """폰 답(HookHold 결과) → session/request_permission 응답의 outcome. 맞는 선택지가 없으면 cancelled."""
+    def pick(*kinds):
+        for k in kinds:
+            for o in options:
+                if isinstance(o, dict) and o.get("kind") == k and isinstance(o.get("optionId"), str):
+                    return o["optionId"]
+        return None
+    oid = None
+    if isinstance(result, dict) and result.get("decision") == "allow":
+        oid = (pick("allow_always") if result.get("always") else None) or pick("allow_once", "allow_always")
+    elif isinstance(result, dict) and result.get("decision") == "deny":
+        oid = pick("reject_once", "reject_always")
+    return {"outcome": "selected", "optionId": oid} if oid else {"outcome": "cancelled"}
+
+
+class AgyAcp:
+    """폰이 연 agy 세션들의 ACP 연결. tid(훅 tid) → {conn, sid, cwd, busy, last, holds, cancel}.
+    conn이 None인 항목은 연결을 여는 중(session/load)이다."""
+
+    def __init__(self, app, clock=time.monotonic):
+        self.app = app
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self.idle_sec = AGY_ACP_IDLE_SEC
+        self.perm_sec = AGY_ACP_PERM_SEC
+
+    # --- 조회
+    def manages(self, tid):
+        """이 세션의 도구 승인은 ACP가 묻는다(훅 승인 붙잡기를 만들지 않는다)."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            return bool(s and (s["conn"] is None or not s["conn"].closed.is_set()))
+
+    def busy(self, tid):
+        with self.lock:
+            s = self.sessions.get(tid)
+            return bool(s and s["busy"])
+
+    def _live(self, tid):
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s and s["conn"] is not None and not s["conn"].closed.is_set():
+                return s["conn"]
+        return None
+
+    # --- 연결
+    def _open(self, exe, cwd):
+        argv = [exe, "acp", "--process-per-session"]
+        try:
+            proc = self.app._agy_popen(argv, cwd=cwd, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            raise AcpError("spawn failed: %s" % str(e)[:150])
+        conn = AcpConn(proc, self._on_request, self._on_close)
+        try:
+            conn.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
+                "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}, timeout=AGY_ACP_INIT_SEC)
+        except AcpError:
+            conn.close()
+            raise
+        return conn
+
+    def _register(self, tid, sid, cwd, conn):
+        conn.tid, conn.sid = tid, sid
+        with self.lock:
+            s = self.sessions.setdefault(tid, {"holds": [], "cancel": False})
+            s.update(conn=conn, sid=sid, cwd=cwd, busy=True, last=self.clock())
+
+    def _on_close(self, conn):
+        holds = []
+        with self.lock:
+            for tid, s in list(self.sessions.items()):
+                if s["conn"] is conn:
+                    holds = list(s["holds"])
+                    del self.sessions[tid]
+        for h in holds:
+            self.app.hooks.finish(h, "gone")
+
+    # --- 시작·이어 말하기·멈춤
+    def start(self, exe, cwd, prompt):
+        """새 대화: 연결·session/new까지 하고 tid를 돌려준다. 첫 prompt는 백그라운드로 돈다."""
+        conn = None
+        try:
+            conn = self._open(exe, cwd)
+            res = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=AGY_ACP_INIT_SEC)
+            sid = res.get("sessionId")
+            tid = hook_session_tid(sid) if isinstance(sid, str) and AGY_CID_RE.match(sid) else None
+            if not tid:
+                raise AcpError("no sessionId")
+        except AcpError as e:
+            if conn is not None:
+                conn.close()
+            raise ApiError(502, "agy_failed", detail=str(e)[:200])
+        app = self.app
+        self._register(tid, sid, cwd, conn)
+        app.hooks.touch(tid, "agy", {"session_id": sid, "cwd": cwd}, app.home)
+        app.hooks.claim_agy_turn(tid)
+        app.tracker.arm_done(tid)
+        app._hook_observe(tid)
+        threading.Thread(target=self._turn, args=(tid, conn, sid, prompt), name="agy-acp-turn", daemon=True).start()
+        return tid
+
+    def send(self, tid, exe, sid, cwd, text):
+        """이어 말하기(begin_agy_send로 working을 이미 잠갔다): 살아 있는 연결이면 그 세션에, 아니면 새 프로세스에서
+        session/load로 연 뒤 prompt. 오래 걸리니 백그라운드."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                self.sessions[tid] = {"conn": None, "sid": sid, "cwd": cwd, "busy": True, "last": self.clock(),
+                                      "holds": [], "cancel": False}
+            else:
+                s["busy"] = True
+                s["cancel"] = False
+        self.app.tracker.arm_done(tid)
+        threading.Thread(target=self._send_bg, args=(tid, exe, sid, cwd, text), name="agy-acp-send",
+                         daemon=True).start()
+
+    def _send_bg(self, tid, exe, sid, cwd, text):
+        conn = self._live(tid)
+        if conn is None:
+            try:
+                conn = self._open(exe, cwd)
+                params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
+                try:
+                    conn.request("session/load", params, timeout=AGY_ACP_INIT_SEC)
+                except AcpError as e:
+                    if e.code is None:  # 끊김·시간 초과는 다른 방법도 소용없다
+                        raise
+                    conn.request("session/resume", params, timeout=AGY_ACP_INIT_SEC)
+                self._register(tid, sid, cwd, conn)
+            except AcpError as e:
+                log.warning("agy acp 열기 실패 %s: %s", tid, e)
+                if conn is not None:
+                    conn.close()
+                with self.lock:
+                    self.sessions.pop(tid, None)
+                self._end_turn(tid, None)
+                return
+        self._turn(tid, conn, sid, text)
+
+    def _turn(self, tid, conn, sid, text):
+        stop = None
+        with self.lock:
+            s = self.sessions.get(tid)
+            skip = bool(s and s.get("cancel"))
+        try:
+            if skip:
+                stop = "cancelled"
+            else:
+                res = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
+                stop = res.get("stopReason")
+        except AcpError as e:
+            log.warning("agy acp 턴 오류 %s: %s", tid, e)
+        self._end_turn(tid, stop)
+
+    def _end_turn(self, tid, stop):
+        """턴 끝(응답·오류·취소): 남은 승인 카드를 치우고 working이면 done으로 덮는다(취소는 끝남 알림을 내지 않는다)."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            holds = []
+            if s is not None:
+                s["busy"] = False
+                s["cancel"] = False
+                s["last"] = self.clock()
+                holds = list(s["holds"])
+        for h in holds:
+            self.app.hooks.finish(h, "gone")
+        if stop == "cancelled":
+            with self.app.tracker.lock:
+                self.app.tracker.done_armed[tid] = False
+        self.app.hooks.end_agy_send(tid, reset_done=True)
+        self.app._hook_observe(tid)
+        log.info("agy acp 턴 끝 %s (%s)", tid, stop or "오류")
+
+    def cancel(self, tid):
+        """진행 중인 턴을 멈춘다(session/cancel). 멈출 턴이 없으면 False."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if not s or not s["busy"]:
+                return False
+            conn, sid, holds = s["conn"], s.get("sid"), list(s["holds"])
+            s["cancel"] = True
+        for h in holds:
+            self.app.hooks.finish(h, "gone")  # 승인 대기 중이면 cancelled로 응답해 에이전트가 턴을 끝내게 한다
+        if conn is not None:
+            try:
+                conn.notify("session/cancel", {"sessionId": sid})
+            except AcpError:
+                pass
+        log.info("agy acp 취소 %s", tid)
+        return True
+
+    # --- 에이전트가 보낸 요청: 도구 권한
+    def _on_request(self, conn, msg):
+        if msg.get("method") == "session/request_permission":
+            return {"result": {"outcome": self._permission(conn, msg.get("params") or {})}}
+        return {"error": {"code": ACP_METHOD_NOT_FOUND, "message": "method not found"}}
+
+    def _permission(self, conn, params):
+        tid = conn.tid
+        app = self.app
+        tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
+        tool = next((tc[k] for k in ("name", "title", "kind") if isinstance(tc.get(k), str) and tc[k]), "tool")
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else tc.get("rawInput")
+        title = tc.get("title") if isinstance(tc.get("title"), str) else None
+        hold = acp_permission_hold(tool, agy_tool_input(args), options, title)
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None or s.get("cancel"):
+                return {"outcome": "cancelled"}
+            s["holds"].append(hold)
+        if app.hooks.add_hold(tid, hold):
+            app._hook_observe(tid)
+        log.info("agy acp 승인 붙잡기 %s %s", tid, tool)
+        end = self.clock() + self.perm_sec
+        timed_out = False
+        while not hold.event.wait(HOOK_POLL):
+            if conn.closed.is_set():
+                if app.hooks.finish(hold, "gone"):
+                    break
+            elif self.clock() >= end:
+                timed_out = True
+                if app.hooks.finish(hold, "gone"):
+                    break
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is not None and hold in s["holds"]:
+                s["holds"].remove(hold)
+        app.hooks.pop_hold(tid, hold)
+        app._hook_observe(tid)
+        if hold.state == "decided":
+            return acp_outcome(options, hold.result)
+        if timed_out:
+            return acp_outcome(options, hold.deny())  # 시간 초과: 거절
+        return {"outcome": "cancelled"}
+
+    # --- 정리
+    def reap(self):
+        """턴이 끝나고 idle_sec 넘게 안 쓴 연결의 프로세스를 끈다(세션은 목록에 남고 다음 글이 session/load로 연다)."""
+        now = self.clock()
+        stale = []
+        with self.lock:
+            for s in self.sessions.values():
+                if s["conn"] is not None and not s["busy"] and not s["holds"] and now - s["last"] >= self.idle_sec:
+                    stale.append(s["conn"])
+        for conn in stale:
+            log.info("agy acp 유휴 정리 %s", conn.tid)
+            conn.close()
+        return len(stale)
+
+    def shutdown(self):
+        with self.lock:
+            conns = [s["conn"] for s in self.sessions.values() if s["conn"] is not None]
+        for conn in conns:
+            conn.close()
 
 
 class MultiBackend:
@@ -9112,6 +9560,7 @@ class App:
         self._pending = []
         self._detected = None
         self._agy_popen = subprocess.Popen
+        self.agy_acp = AgyAcp(self)
         self.stop = threading.Event()
 
     def _notify(self, payload):
@@ -9567,6 +10016,10 @@ class App:
                 self.check_reminders()
             except Exception:  # noqa: BLE001
                 log.exception("다시 알림 오류")
+            try:
+                self.agy_acp.reap()
+            except Exception:  # noqa: BLE001
+                log.exception("agy acp 정리 오류")
 
     # --- 훅 세션
     def hook_event(self, agent, body, alive=lambda: True):
@@ -9657,8 +10110,8 @@ class App:
         if ev == "PreToolUse":
             hold = None
             if agent == "agy":
-                if tool not in AGY_HOLD_TOOLS:
-                    return None  # 출력 없음 = 허용(`{}`는 거부다)
+                if tool not in AGY_HOLD_TOOLS or self.agy_acp.manages(tid):
+                    return None  # 출력 없음 = 허용(`{}`는 거부다). ACP 세션의 승인은 session/request_permission이 묻는다
                 res = self._hook_hold(tid, hook_permission_hold(agent, body), alive)
                 return res if res != {} else {"decision": "ask"}  # 붙잡지 못했다: agy의 평소 승인 흐름
             if agent == "claude" and tool == "AskUserQuestion":
@@ -10405,7 +10858,7 @@ class App:
                 raise ApiError(400, "not_installed")
             if not prompt:
                 raise ApiError(400, "prompt_required")
-            tid = self._launch_agy_print(exe, p, prompt)
+            tid = self.agy_acp.start(exe, p, prompt)
             log.info("새 에이전트 %s (agy)", tid)
             return {"id": tid}
         else:
@@ -10436,6 +10889,16 @@ class App:
         log.info("keys %s %s", tid, " ".join(keys))
         return {"ok": True}
 
+    def api_cancel(self, tid):
+        """폰에서 agy 세션의 진행 중인 턴을 멈춘다(ACP session/cancel). 앱의 키 막대는 훅 세션에 없어 서버 API만 있다."""
+        if not isinstance(tid, str) or not ID_RE.match(tid):
+            raise ApiError(400, "bad_id")
+        if not self.hooks.has(tid):
+            raise ApiError(404, "not_found")
+        if not self.agy_acp.cancel(tid):
+            raise ApiError(409, "not_running")
+        return {"ok": True}
+
     def api_send(self, tid, body):
         text = validate_text(body.get("text"))
         if self.hooks.has(tid):
@@ -10462,80 +10925,8 @@ class App:
         return (self.hooks.agy_target(tid, home=self.home) is not None
                 and self.agent_catalog.executable("agy") is not None)
 
-    def _drain_agy_proc(self, proc):
-        try:
-            if proc.stdout is not None:
-                for _ in proc.stdout:
-                    pass
-            if proc.stderr is not None:
-                err = proc.stderr.read()
-                if proc.wait() != 0 and err:
-                    log.warning("agy -p 종료(%s): %s", proc.returncode,
-                                err.decode("utf-8", errors="replace").strip()[:200])
-            else:
-                proc.wait()
-        except Exception:
-            log.warning("agy -p 정리 실패", exc_info=True)
-
-    def _launch_agy_print(self, exe, cwd, prompt):
-        """agy -p=<prompt>를 백그라운드로 띄우고 init 줄에서 conversation_id를 읽어 훅 tid를 반환한다."""
-        argv = [exe, "--output-format", "stream-json", "-p=" + prompt]
-        try:
-            proc = self._agy_popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError as e:
-            raise ApiError(502, "agy_failed", detail=str(e)[:200])
-        box = {}
-        ready = threading.Event()
-
-        def read_init():
-            try:
-                for raw in proc.stdout:
-                    try:
-                        ev = json.loads(raw.decode("utf-8", errors="replace"))
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-                    cid = ev.get("conversation_id") if isinstance(ev, dict) else None
-                    if isinstance(cid, str) and AGY_CID_RE.match(cid):
-                        box["cid"] = cid
-                        break
-            finally:
-                ready.set()
-                self._drain_agy_proc(proc)
-
-        threading.Thread(target=read_init, daemon=True).start()
-        if not ready.wait(10.0) or "cid" not in box:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            raise ApiError(502, "agy_failed")
-        tid = hook_session_tid(box["cid"])
-        if not tid:
-            raise ApiError(502, "agy_failed")
-        self.hooks.touch(tid, "agy", {"session_id": box["cid"], "cwd": cwd}, self.home)
-        self.hooks.set_base(tid, "working")
-        return tid
-
-    def _agy_resume_bg(self, tid, exe, sid, cwd, text):
-        argv = [exe, "--output-format", "stream-json", "--resume=" + sid, "-p=" + text]
-        ok = False
-        try:
-            proc = self._agy_popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            err = proc.stderr.read() if proc.stderr is not None else b""
-            rc = proc.wait()
-            ok = rc == 0
-            if not ok:
-                log.warning("agy --resume 실패 %s (rc=%s): %s", tid, rc,
-                            err.decode("utf-8", errors="replace").strip()[:200])
-        except Exception:
-            log.warning("agy --resume 실행 오류 %s", tid, exc_info=True)
-        finally:
-            self.hooks.end_agy_send(tid, reset_done=not ok)
-
     def _hook_send(self, tid, text):
-        """훅 세션에 글 보내기: agy는 agy -p --resume로, Claude는 hook-wait 줄에 넣어 깨운다."""
+        """훅 세션에 글 보내기: agy는 agy acp 세션에 prompt로, Claude는 hook-wait 줄에 넣어 깨운다."""
         with self.term_lock(tid):
             self.require_claude(tid)
             if self.hooks.agy_target(tid, home=self.home) is not None:
@@ -10547,8 +10938,8 @@ class App:
                     raise ApiError(409, "busy")
                 if err or not sid:
                     raise ApiError(409, "unsupported")
-                threading.Thread(target=self._agy_resume_bg, args=(tid, exe, sid, cwd, text), daemon=True).start()
-                log.info("send %s (agy -p --resume, %d자)", tid, len(text))
+                self.agy_acp.send(tid, exe, sid, cwd, text)
+                log.info("send %s (agy acp, %d자)", tid, len(text))
                 return {"ok": True, "queued": False}
             if not self.hooks.wake_ready(tid):
                 raise ApiError(409, "unsupported")
@@ -11238,6 +11629,7 @@ ROUTES = [
     ("POST", re.compile(r"^/api/agents$"), "agents"),
     ("POST", re.compile(r"^/api/terminals/([^/]+)/keys$"), "keys"),
     ("POST", re.compile(r"^/api/terminals/([^/]+)/send$"), "send"),
+    ("POST", re.compile(r"^/api/terminals/([^/]+)/cancel$"), "cancel"),
     ("POST", re.compile(r"^/api/devices$"), "add_device"),
     ("DELETE", re.compile(r"^/api/devices$"), "delete_device"),
     ("POST", re.compile(r"^/api/live-activity$"), "live_activity"),
@@ -11478,6 +11870,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     res = app.api_keys(tid, body)
                 elif name == "send":
                     res = app.api_send(tid, body)
+                elif name == "cancel":
+                    res = app.api_cancel(tid)
                 elif name == "add_device":
                     res = app.api_add_device(body)
                 elif name == "live_activity":
@@ -12355,6 +12749,7 @@ def cmd_serve():
         srv.serve_forever()
     finally:
         app.stop.set()
+        app.agy_acp.shutdown()
     return 0
 
 

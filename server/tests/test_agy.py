@@ -484,108 +484,237 @@ class AgyInstallTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.dirname(self.path)))
 
 
-class _FakeAgyProc:
-    def __init__(self, stdout_lines=(), stderr_bytes=b"", rc=0):
-        self.stdout = list(stdout_lines)
-        self._stderr_bytes = stderr_bytes
-        self.stderr = self
-        self.returncode = rc
-        self.terminated = False
-
-    def read(self):
-        return self._stderr_bytes
-
-    def wait(self):
-        return self.returncode
-
-    def terminate(self):
-        self.terminated = True
+FAKE_ACP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "fake_agy_acp.py")
 
 
-class AgyPrintSendAndLaunchTests(hb.HookBase):
+class AgyAcpTests(hb.HookBase):
+    """폰에서 시작·이어 말하는 agy 세션은 agy acp로 돈다. 가짜 agy(fixtures/fake_agy_acp.py)를 실제 자식 프로세스로 띄운다."""
+
     def setUp(self):
         super().setUp()
         self.bin = tempfile.mkdtemp()
         self.addCleanup(lambda: shutil.rmtree(self.bin, ignore_errors=True))
         self.work = os.path.join(self.home, "proj")
         os.makedirs(self.work, exist_ok=True)
+        self.log = os.path.join(self.bin, "acp.log")
+        env = mock.patch.dict(os.environ, {"FAKE_ACP_LOG": self.log, "FAKE_ACP_SID": CID})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.app.agy_acp.shutdown)
+        self.exe = os.path.join(self.bin, "agy")
+        with open(self.exe, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, FAKE_ACP))
+        os.chmod(self.exe, 0o755)
         self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
-
-    def _install_agy(self):
-        p = os.path.join(self.bin, "agy.exe" if os.name == "nt" else "agy")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\n")
-        os.chmod(p, 0o755)
-        return p
-
-    def _touch_cli_db(self, cid=CID):
         d = os.path.join(self.home, ".gemini", "antigravity-cli", "conversations")
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, cid + ".db"), "wb") as f:
-            f.write(b"")
+        open(os.path.join(d, CID + ".db"), "wb").close()
 
-    def test_caps_and_send_resume(self):
-        self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
-        self.hook("agy", load("agy-stop-1.5.8.json", cwd=self.work))
-        # agy 미설치 또는 antigravity-cli DB 없음(데스크톱 앱 전용 대화) 시 send 불가
-        terms = self.req("GET", "/api/terminals")[1]["terminals"]
-        agy_term = [t for t in terms if t["id"] == TID][0]
-        self.assertEqual(agy_term["caps"], [])
-        exe = self._install_agy()
-        self.app.agent_catalog._cache = None
-        terms = self.req("GET", "/api/terminals")[1]["terminals"]
-        agy_term = [t for t in terms if t["id"] == TID][0]
-        self.assertEqual(agy_term["caps"], [])
-        self._touch_cli_db()
-        terms = self.req("GET", "/api/terminals")[1]["terminals"]
-        agy_term = [t for t in terms if t["id"] == TID][0]
-        self.assertEqual(agy_term["caps"], ["send"])
+    def entries(self, method=None):
+        try:
+            with open(self.log, encoding="utf-8") as f:
+                recs = [json.loads(line) for line in f if line.strip()]
+        except FileNotFoundError:
+            return []
+        return [r for r in recs if method is None or r.get("method") == method]
 
-        calls = []
-        done_ev = __import__("threading").Event()
+    def outcomes(self):
+        return [r["outcome"] for r in self.entries() if r.get("event") == "outcome"]
 
-        def fake_popen(argv, **kw):
-            calls.append((argv, kw))
-            done_ev.set()
-            return _FakeAgyProc(rc=0)
-
-        self.app._agy_popen = fake_popen
-        code, res = self.req("POST", "/api/terminals/%s/send" % TID, {"text": "-flag 시작"})
-        self.assertEqual((code, res), (200, {"ok": True, "queued": False}))
-        self.assertTrue(done_ev.wait(2.0))
-        self.assertEqual(calls[0][0], [exe, "--output-format", "stream-json", "--resume=" + CID, "-p=-flag 시작"])
-        self.assertEqual(calls[0][1]["cwd"], self.work)
-
-    def test_send_busy_and_failure_resets_done(self):
-        self._install_agy()
-        self._touch_cli_db()
-        self.hook("agy", load("agy-session-start-1.5.8.json", cwd=self.work))
-        self.hook("agy", load("agy-pre-invocation-1.5.8.json", cwd=self.work))
-        # working 중이면 409 busy
-        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "hi"})[0], 409)
-        self.hook("agy", load("agy-stop-1.5.8.json", cwd=self.work))
-        # 실패 종료 시 working에서 done으로 복구
-        self.app._agy_popen = lambda argv, **kw: _FakeAgyProc(stderr_bytes=b"boom", rc=1)
-        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "hi"})[0], 200)
-        wait_for(lambda: self.status(TID)["state"] == "done")
-
-    def test_launch_new_agy_session(self):
-        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})[0], 400)
-        exe = self._install_agy()
-        self.app.agent_catalog._cache = None
-        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj"})[0], 400)
-        calls = []
-        init_line = json.dumps({"event": "init", "conversation_id": CID}).encode("utf-8") + b"\n"
-
-        def fake_popen(argv, **kw):
-            calls.append((argv, kw))
-            return _FakeAgyProc(stdout_lines=[init_line], rc=0)
-
-        self.app._agy_popen = fake_popen
-        code, res = self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})
+    def new_session(self, prompt):
+        code, res = self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": prompt})
         self.assertEqual((code, res), (200, {"id": TID}))
-        self.assertEqual(calls[0][0], [exe, "--output-format", "stream-json", "-p=안녕"])
-        self.assertEqual(calls[0][1]["cwd"], os.path.realpath(self.work))
+
+    def done(self):
+        wait_for(lambda: self.status(TID)["state"] == "done")
+        wait_for(lambda: not self.app.agy_acp.busy(TID))
+
+    def test_launch_new_session_runs_acp_and_ends_done(self):
+        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})[0], 200)
+        start = self.entries("session/new")[0]
+        self.assertEqual(start["params"]["cwd"], os.path.realpath(self.work))
+        self.assertEqual(self.entries()[0]["argv"], ["acp", "--process-per-session"])
+        init = self.entries("initialize")[0]["params"]
+        self.assertEqual(init["clientCapabilities"], {"fs": {"readTextFile": False, "writeTextFile": False},
+                                                      "terminal": False})
+        wait_for(lambda: self.entries("session/prompt"))
+        self.assertEqual(self.entries("session/prompt")[0]["params"],
+                         {"sessionId": CID, "prompt": [{"type": "text", "text": "안녕"}]})
+        self.done()
+        t = [x for x in self.req("GET", "/api/terminals")[1]["terminals"] if x["id"] == TID][0]
+        self.assertEqual((t["agent_kind"], t["caps"]), ("agy", ["send"]))
+        # 끝남 알림 한 번
+        wait_for(lambda: [p for p in self.pusher.payloads if p.get("state") == "done"])
+        self.assertEqual(len([p for p in self.pusher.payloads if p.get("state") == "done"]), 1)
+
+    def test_launch_validation_and_failure(self):
+        self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=tempfile.mkdtemp(), extra_dirs=())
+        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})[0], 400)
+        self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
+        self.assertEqual(self.req("POST", "/api/agents", {"agent": "agy", "path": "proj"})[0], 400)
+        # acp를 모르는 agy: 바로 끝나는 프로세스 → 폴백 없이 502
+        with open(self.exe, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 2\n")
+        self.app.agent_catalog._cache = None
+        code, res = self.req("POST", "/api/agents", {"agent": "agy", "path": "proj", "prompt": "안녕"})
+        self.assertEqual((code, res["error"]), (502, "agy_failed"))
+        self.assertEqual(self.app.hooks.sessions, {})
+
+    def test_permission_card_allow_then_deny(self):
+        self.new_session("ask write_file")
+        p = self.blocked(TID)
+        self.assertEqual((p["kind"], p["title"], p["reject_index"], p["always_index"]),
+                         ("approval", "Write file", 1, None))
+        self.assertIn("hello.txt", p["body"])
+        self.assertEqual(self.status(TID), {"state": "blocked", "kind": "permission", "msg": "approve write_file",
+                                            "app": "agy"})
+        self.assertEqual(self.pusher.payloads[-1]["aps"]["category"], "HR_PERMISSION")
+        self.assertEqual(self.answer(TID, {"action": "approve", "prompt_id": p["id"]})[0], 200)
+        wait_for(lambda: self.outcomes() == [{"outcome": "selected", "optionId": "allow"}])
+        self.done()
+        # 두 번째 턴: 거절
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "ask run_command"})[0], 200)
+        p = self.blocked(TID)
+        self.assertEqual(p["title"], "Shell command")
+        self.assertIn("touch made.txt", p["body"])
+        self.assertEqual(self.prompt_answer(TID, {"prompt_id": p["id"], "option_index": 1})[0], 200)
+        wait_for(lambda: len(self.outcomes()) == 2)
+        self.assertEqual(self.outcomes()[1], {"outcome": "selected", "optionId": "deny"})
+        self.done()
+
+    def test_allow_always_maps_to_session_allow(self):
+        self.new_session("ask write_file always")
+        p = self.blocked(TID)
+        self.assertEqual((p["always_index"], p["reject_index"]), (1, 2))
+        self.assertIn("session", p["options"][1]["label"])
+        self.assertEqual(self.answer(TID, {"action": "always", "prompt_id": p["id"]})[0], 200)
+        wait_for(lambda: self.outcomes() == [{"outcome": "selected", "optionId": "allow_all"}])
+        self.done()
+
+    def test_hook_does_not_make_second_card_for_acp_session(self):
+        self.new_session("ask write_file")
+        self.blocked(TID)
+        # 같은 도구 호출의 훅 PreToolUse: ACP가 이미 물었으니 훅은 붙잡지 않고 통과(출력 없음)
+        code, res = self.hook("agy", load("agy-pretooluse-run-command-1.5.8.json", conversationId=CID))
+        self.assertEqual((code, res), (200, None))
+        self.assertEqual(self.app.hooks.queued(TID), 1)
+        p = self.blocked(TID)
+        self.assertEqual(self.answer(TID, {"action": "approve", "prompt_id": p["id"]})[0], 200)
+        self.done()
+
+    def test_cancel_running_turn_ends_done_without_notification(self):
+        self.new_session("slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        self.assertEqual(self.status(TID)["state"], "working")
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % TID)[0], 200)
+        wait_for(lambda: self.entries("session/cancel"))
+        self.assertEqual(self.entries("session/cancel")[0]["params"], {"sessionId": CID})
+        self.done()  # 훅 Stop 없이도 working이 굳지 않는다
+        self.assertEqual([p for p in self.pusher.payloads if p.get("state") == "done"], [])
+        # 멈출 턴이 없다
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % TID)[1]["error"], "not_running")
+        self.assertEqual(self.req("POST", "/api/terminals/hnone/cancel")[0], 404)
+
+    def test_cancel_while_waiting_for_permission_clears_card(self):
+        self.new_session("ask write_file")
+        self.blocked(TID)
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % TID)[0], 200)
+        wait_for(lambda: self.outcomes() == [{"outcome": "cancelled"}])
+        self.done()
+        self.assertIsNone(self.app.hooks.current_prompt(TID))
+
+    def test_turn_end_while_waiting_clears_card(self):
+        # 훅 Stop(PC에서 먼저 답함)이 와도 ACP 응답은 cancelled로 나가고 카드는 사라진다
+        self.new_session("ask write_file")
+        self.blocked(TID)
+        self.hook("agy", load("agy-stop-1.5.8.json", conversationId=CID))
+        wait_for(lambda: self.outcomes() == [{"outcome": "cancelled"}])
+        self.assertIsNone(self.app.hooks.current_prompt(TID))
+
+    def test_send_reuses_live_session_and_busy(self):
+        self.new_session("안녕")
+        self.done()
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "slow"})[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "또"})[1]["error"], "busy")
+        self.req("POST", "/api/terminals/%s/cancel" % TID)
+        self.done()
+        pids = {r["pid"] for r in self.entries()}
+        self.assertEqual(len(pids), 1)  # 같은 프로세스
+        self.assertEqual(self.entries("session/load"), [])
+
+    def test_send_without_process_loads_conversation(self):
+        self.new_session("안녕")
+        self.done()
+        self.app.agy_acp.sessions[TID]["conn"].close()  # 서버 재시작·프로세스 종료
+        wait_for(lambda: not self.app.agy_acp.manages(TID))
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "이어서"})[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        load_rec = self.entries("session/load")[0]
+        self.assertEqual(load_rec["params"]["sessionId"], CID)
+        self.assertEqual(load_rec["params"]["cwd"], os.path.realpath(self.work))
+        self.assertEqual(self.entries("session/prompt")[1]["params"]["prompt"][0]["text"], "이어서")
+        self.assertEqual(len({r["pid"] for r in self.entries()}), 2)
+        self.done()
+
+    def test_send_load_unsupported_falls_back_to_resume_then_fails_clean(self):
+        self.new_session("안녕")
+        self.done()
+        self.app.agy_acp.sessions[TID]["conn"].close()
+        wait_for(lambda: not self.app.agy_acp.manages(TID))
+        with mock.patch.dict(os.environ, {"FAKE_ACP_NO_LOAD": "1"}):
+            self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "이어서"})[0], 200)
+            wait_for(lambda: self.entries("session/resume"))
+            wait_for(lambda: not self.app.agy_acp.busy(TID) and self.status(TID)["state"] == "done")
+        self.assertEqual(len(self.entries("session/prompt")), 1)  # 열기 실패: prompt 없이 done으로 복구
+
+    def test_idle_reap_closes_process_and_next_send_reopens(self):
+        t = [1000.0]
+        acp = self.app.agy_acp
+        acp.clock = lambda: t[0]
+        self.new_session("안녕")
+        self.done()
+        conn = acp.sessions[TID]["conn"]
+        self.assertEqual(acp.reap(), 0)
+        t[0] += acp.idle_sec - 1
+        self.assertEqual(acp.reap(), 0)
+        t[0] += 2
+        self.assertEqual(acp.reap(), 1)
+        wait_for(lambda: conn.proc.poll() is not None)
+        self.assertFalse(acp.manages(TID))
+        self.assertEqual(self.req("POST", "/api/terminals/%s/send" % TID, {"text": "다시"})[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.assertEqual(len(self.entries("session/load")), 1)
+
+    def test_busy_session_is_not_reaped_and_shutdown_kills_children(self):
+        t = [1000.0]
+        acp = self.app.agy_acp
+        acp.clock = lambda: t[0]
+        self.new_session("slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        conn = acp.sessions[TID]["conn"]
+        t[0] += acp.idle_sec * 3
+        self.assertEqual(acp.reap(), 0)
+        acp.shutdown()
+        wait_for(lambda: conn.proc.poll() is not None)
+
+    def test_permission_timeout_denies(self):
+        self.app.agy_acp.perm_sec = 0.3
+        self.new_session("ask write_file")
+        wait_for(lambda: self.outcomes() == [{"outcome": "selected", "optionId": "deny"}])
+        self.done()
+
+    def test_acp_outcome_mapping(self):
+        opts = [{"optionId": "a", "kind": "allow_once"}, {"optionId": "b", "kind": "allow_always"},
+                {"optionId": "c", "kind": "reject_once"}]
+        self.assertEqual(hr.acp_outcome(opts, {"decision": "allow"}), {"outcome": "selected", "optionId": "a"})
+        self.assertEqual(hr.acp_outcome(opts, {"decision": "allow", "always": True}),
+                         {"outcome": "selected", "optionId": "b"})
+        self.assertEqual(hr.acp_outcome(opts[:2], {"decision": "allow", "always": True}),
+                         {"outcome": "selected", "optionId": "b"})
+        self.assertEqual(hr.acp_outcome(opts, {"decision": "deny"}), {"outcome": "selected", "optionId": "c"})
+        self.assertEqual(hr.acp_outcome(opts[:2], {"decision": "deny"}), {"outcome": "cancelled"})
+        self.assertEqual(hr.acp_outcome(opts, None), {"outcome": "cancelled"})
 
 
 if __name__ == "__main__":
