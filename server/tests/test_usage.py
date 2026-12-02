@@ -43,6 +43,7 @@ class HomeCase(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home})
         self.env.start()
         hr._usage_file_cache.clear()
+        hr._usage_cache_loaded = True
         hr._usage_limits_cache.update(at=0.0, next=0.0, value=None)
         os.makedirs(os.path.join(self.home, ".claude", "projects", "p1"))
 
@@ -154,6 +155,146 @@ class TotalsTests(HomeCase):
         shutil.rmtree(os.path.join(self.home, ".claude"))
         t, m, d = hr.usage_totals("7d", now=NOW)
         self.assertEqual((t["cost_usd"], m, len(d)), (0.0, [], 7))
+
+
+class IncrementalTests(HomeCase):
+    SON = "claude-sonnet-4-5"
+
+    def append(self, path, text):
+        with open(path, "a") as f:
+            f.write(text)
+
+    def test_append_reads_only_new_lines(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        hr.usage_totals("7d", now=NOW)
+        size = os.path.getsize(path)
+        self.append(path, line(self.SON, iso(0), "m2", "r2", i=5) + "\n")
+        with mock.patch.object(hr, "usage_parse_file", wraps=hr.usage_parse_file) as pf:
+            t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 15)
+        self.assertEqual(pf.call_args[0][1], size)
+
+    def test_partial_last_line_completed_later(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        full = line(self.SON, iso(0), "m2", "r2", i=5)
+        self.append(path, full[:40])
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 10)
+        self.append(path, full[40:] + "\n")
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 15)
+
+    def test_unterminated_but_complete_last_line_counts_once(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        self.append(path, line(self.SON, iso(0), "m2", "r2", i=5))
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 15)
+        self.append(path, "\n" + line(self.SON, iso(0), "m3", "r3", i=1) + "\n")
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 16)
+
+    def test_shrunk_file_is_reread(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10),
+                                          line(self.SON, iso(0), "m2", "r2", i=20)])
+        hr.usage_totals("7d", now=NOW)
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m9", "r9", i=3)])
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 3)
+        self.assertTrue(os.path.exists(path))
+
+    def test_rewritten_head_is_reread(self):
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        hr.usage_totals("7d", now=NOW)
+        # 같거나 더 큰 크기로 앞부분이 바뀐 파일
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m7", "r7", i=70), line(self.SON, iso(0), "m8", "r8", i=80)])
+        t, _m, _d = hr.usage_totals("7d", now=NOW)
+        self.assertEqual(t["input"], 150)
+
+    def test_same_as_full_reparse(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(i % 5), "m%d" % i, "r%d" % i, i=i + 1, o=i) for i in range(50)])
+        hr.usage_totals("30d", now=NOW)
+        for n in range(3):
+            self.append(path, "\n".join(line(self.SON, iso(0), "x%d_%d" % (n, j), "y", i=2) for j in range(7)) + "\n")
+            inc = hr.usage_totals("30d", now=NOW)
+            hr._usage_file_cache.clear()
+            full = hr.usage_totals("30d", now=NOW)
+            self.assertEqual(inc, full)
+
+
+class DiskCacheTests(HomeCase):
+    SON = "claude-sonnet-4-5"
+
+    def setUp(self):
+        super().setUp()
+        self.cache = os.path.join(self.home, "cfg", "usage-cache.json")
+
+    def test_roundtrip_skips_parse(self):
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10, o=2), line(self.SON, iso(3), "m2", "r2", i=4)])
+        want = hr.usage_totals("30d", now=NOW)
+        self.assertTrue(hr.usage_cache_save(self.cache, now=NOW))
+        hr._usage_file_cache.clear()
+        self.assertEqual(hr.usage_cache_load(self.cache), 1)
+        with mock.patch.object(hr, "usage_parse_file", wraps=hr.usage_parse_file) as pf:
+            got = hr.usage_totals("30d", now=NOW)
+        pf.assert_not_called()
+        self.assertEqual(got, want)
+
+    def test_loaded_cache_resumes_after_append(self):
+        path = self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        hr.usage_totals("30d", now=NOW)
+        size = os.path.getsize(path)
+        hr.usage_cache_save(self.cache, now=NOW)
+        hr._usage_file_cache.clear()
+        hr.usage_cache_load(self.cache)
+        with open(path, "a") as f:
+            f.write(line(self.SON, iso(0), "m2", "r2", i=5) + "\n")
+        with mock.patch.object(hr, "usage_parse_file", wraps=hr.usage_parse_file) as pf:
+            t, _m, _d = hr.usage_totals("30d", now=NOW)
+        self.assertEqual(t["input"], 15)
+        self.assertEqual(pf.call_args[0][1], size)
+
+    def test_broken_or_wrong_version_ignored(self):
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        os.makedirs(os.path.dirname(self.cache))
+        for body in ("{not json", json.dumps({"version": 99, "models": [], "files": {}}),
+                     json.dumps({"version": hr.USAGE_CACHE_VERSION, "models": [], "files": {"x": {"recs": [[1]]}}}), "[]"):
+            with open(self.cache, "w") as f:
+                f.write(body)
+            hr._usage_file_cache.clear()
+            self.assertEqual(hr.usage_cache_load(self.cache), 0)
+            t, _m, _d = hr.usage_totals("30d", now=NOW)
+            self.assertEqual(t["input"], 10)
+
+    def test_save_drops_old_and_missing_files(self):
+        keep = self.write_log("keep.jsonl", [line(self.SON, iso(0), "m1", "r1", i=1)])
+        old = self.write_log("old.jsonl", [line(self.SON, iso(0), "m2", "r2", i=2)])
+        gone = self.write_log("gone.jsonl", [line(self.SON, iso(0), "m3", "r3", i=3)])
+        hr.usage_totals("30d", now=NOW)
+        os.utime(old, (NOW - 60 * 86400, NOW - 60 * 86400))
+        hr._usage_file_cache[old]["mtime_ns"] = int((NOW - 60 * 86400) * 1e9)
+        os.unlink(gone)
+        hr.usage_cache_save(self.cache, now=NOW)
+        with open(self.cache) as f:
+            files = json.load(f)["files"]
+        self.assertEqual(list(files), [keep])
+        self.assertFalse(os.path.exists(self.cache + ".%d.tmp" % os.getpid()))
+
+    def test_concurrent_requests_parse_once(self):
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        with mock.patch.object(hr, "usage_parse_file", wraps=hr.usage_parse_file) as pf:
+            ts = [threading.Thread(target=hr.usage_totals, args=("30d", NOW)) for _ in range(6)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(pf.call_count, 1)
+
+    def test_prewarm_saves_cache(self):
+        self.write_log("a.jsonl", [line(self.SON, iso(0), "m1", "r1", i=10)])
+        with mock.patch.object(hr, "usage_cache_path", return_value=self.cache):
+            hr._usage_cache_loaded = False
+            hr.usage_prewarm()
+        self.assertTrue(os.path.exists(self.cache))
 
 
 class LimitsTests(HomeCase):

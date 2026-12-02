@@ -11490,8 +11490,20 @@ def usage_limits(refresh=False, now=None):
 
 # ---- 토큰·비용: ~/.claude/projects/**/*.jsonl
 
-_usage_file_cache = {}  # path -> ((mtime_ns, size), [레코드])
-_usage_file_lock = threading.Lock()
+_usage_file_cache = {}  # path -> {"mtime_ns", "size", "pos", "head_len", "head", "recs"}
+_usage_file_lock = threading.Lock()   # 캐시 dict 접근
+_usage_parse_lock = threading.RLock()  # 파일 읽기(요청·미리 읽기가 같은 파일을 두 번 읽지 않게)
+_usage_cache_loaded = False
+_usage_cache_saved_at = 0.0
+_usage_cache_dirty = False
+USAGE_CACHE_VERSION = 1
+USAGE_CACHE_HEAD = 4096
+USAGE_CACHE_KEEP_DAYS = 30
+USAGE_CACHE_SAVE_EVERY = 60.0
+
+
+def usage_cache_path():
+    return os.path.join(os.path.dirname(config_path()), "usage-cache.json")
 
 
 def _usage_int(v):
@@ -11499,39 +11511,183 @@ def _usage_int(v):
     return int(n) if n is not None and n > 0 else 0
 
 
-def usage_parse_file(path):
-    """assistant 줄 -> [(dedupe키 또는 None, epoch, model, in, out, cache_read, cache_write)]"""
+def _usage_parse_line(line):
+    """한 줄 -> 레코드 또는 None"""
+    if b'"assistant"' not in line or b'"usage"' not in line:
+        return None
+    try:
+        d = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or d.get("type") != "assistant":
+        return None
+    msg = d.get("message")
+    if not isinstance(msg, dict):
+        return None
+    usage = msg.get("usage")
+    model = msg.get("model")
+    if not isinstance(usage, dict) or not isinstance(model, str) or model.startswith("<"):
+        return None
+    ts = _usage_parse_ts(d["timestamp"]) if isinstance(d.get("timestamp"), str) else None
+    if ts is None:
+        return None
+    mid, rid = msg.get("id"), d.get("requestId")
+    key = (mid, rid) if isinstance(mid, str) and isinstance(rid, str) else None
+    return (key, ts, model, _usage_int(usage.get("input_tokens")),
+            _usage_int(usage.get("output_tokens")),
+            _usage_int(usage.get("cache_read_input_tokens")),
+            _usage_int(usage.get("cache_creation_input_tokens")))
+
+
+def usage_parse_file(path, start=0):
+    """start 바이트부터 assistant 줄 -> ([(dedupe키 또는 None, epoch, model, in, out, cache_read, cache_write)], 읽은 끝 위치).
+    줄바꿈 없이 끝난 마지막 줄은 JSON으로 끝까지 읽히면 세고, 아니면(쓰다 만 줄) 그 앞까지만 읽은 것으로 친다."""
     recs = []
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if '"assistant"' not in line or '"usage"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(d, dict) or d.get("type") != "assistant":
-                    continue
-                msg = d.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                usage = msg.get("usage")
-                model = msg.get("model")
-                if not isinstance(usage, dict) or not isinstance(model, str) or model.startswith("<"):
-                    continue
-                ts = _usage_parse_ts(d["timestamp"]) if isinstance(d.get("timestamp"), str) else None
-                if ts is None:
-                    continue
-                mid, rid = msg.get("id"), d.get("requestId")
-                key = (mid, rid) if isinstance(mid, str) and isinstance(rid, str) else None
-                recs.append((key, ts, model, _usage_int(usage.get("input_tokens")),
-                             _usage_int(usage.get("output_tokens")),
-                             _usage_int(usage.get("cache_read_input_tokens")),
-                             _usage_int(usage.get("cache_creation_input_tokens"))))
+        with open(path, "rb") as f:
+            f.seek(start)
+            pos = start
+            while True:
+                ln = f.readline()
+                if not ln:
+                    break
+                if not ln.endswith(b"\n"):
+                    try:
+                        json.loads(ln.decode("utf-8", "replace"))
+                    except ValueError:
+                        break  # 쓰다 만 줄
+                pos += len(ln)
+                r = _usage_parse_line(ln)
+                if r is not None:
+                    recs.append(r)
     except OSError:
         return None
+    return recs, pos
+
+
+def _usage_head(path, n):
+    """파일 앞 n바이트 해시. 읽을 수 없거나 n바이트가 안 되면 None."""
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            b = f.read(n)
+    except OSError:
+        return None
+    return hashlib.sha1(b).hexdigest() if len(b) == n else None
+
+
+def _usage_read(path, stt):
+    """캐시를 쓰거나 이어 읽어 path의 레코드를 돌려준다(읽을 수 없으면 None). _usage_parse_lock 안에서 부른다."""
+    global _usage_cache_dirty
+    sig = (stt.st_mtime_ns, stt.st_size)
+    with _usage_file_lock:
+        ent = _usage_file_cache.get(path)
+    if ent and (ent["mtime_ns"], ent["size"]) == sig:
+        return ent["recs"]
+    start, base = 0, []
+    if ent and ent["pos"] <= stt.st_size and _usage_head(path, ent["head_len"]) == ent["head"]:
+        start, base = ent["pos"], ent["recs"]  # 커지기만 했다: 새 줄만 읽어 붙인다
+    got = usage_parse_file(path, start)
+    if got is None:
+        return None
+    new, end = got
+    hl = min(USAGE_CACHE_HEAD, end)
+    head = _usage_head(path, hl)
+    if head is None:
+        hl, head = 0, _usage_head(path, 0)
+    recs = base + new if start else new
+    with _usage_file_lock:
+        _usage_file_cache[path] = {"mtime_ns": sig[0], "size": sig[1], "pos": end, "head_len": hl,
+                                   "head": head, "recs": recs}
+        _usage_cache_dirty = True
     return recs
+
+
+def usage_cache_save(path=None, now=None):
+    """파일별 캐시를 임시 파일에 쓴 뒤 rename한다. 30일 밖·사라진 파일은 뺀다."""
+    global _usage_cache_dirty, _usage_cache_saved_at
+    path = path or usage_cache_path()
+    now = time.time() if now is None else now
+    cutoff_ns = int((now - (USAGE_CACHE_KEEP_DAYS + 1) * 86400) * 1e9)
+    with _usage_file_lock:
+        items = [(p, e) for p, e in _usage_file_cache.items() if e["mtime_ns"] >= cutoff_ns]
+    models, files = [], {}
+    midx = {}
+    for p, e in items:
+        if not os.path.exists(p):
+            continue
+        rows = []
+        for key, ts, model, i, o, cr, cw in e["recs"]:
+            if model not in midx:
+                midx[model] = len(models)
+                models.append(model)
+            rows.append([key[0] if key else None, key[1] if key else None, ts, midx[model], i, o, cr, cw])
+        files[p] = {"mtime_ns": e["mtime_ns"], "size": e["size"], "pos": e["pos"],
+                    "head_len": e["head_len"], "head": e["head"], "recs": rows}
+    data = {"version": USAGE_CACHE_VERSION, "models": models, "files": files}
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        log.warning("사용량 캐시 저장 실패", exc_info=True)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+    with _usage_file_lock:
+        _usage_cache_dirty = False
+        _usage_cache_saved_at = time.time()
+    return True
+
+
+def usage_cache_load(path=None):
+    """디스크 캐시를 _usage_file_cache에 채운다. 없거나 깨졌거나 버전이 다르면 무시한다."""
+    global _usage_cache_loaded
+    path = path or usage_cache_path()
+    out = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("version") != USAGE_CACHE_VERSION:
+            raise ValueError("version")
+        models = data["models"]
+        for p, e in data["files"].items():
+            recs = []
+            for mid, rid, ts, mi, i, o, cr, cw in e["recs"]:
+                recs.append(((mid, rid) if mid is not None else None, float(ts), models[mi], int(i), int(o), int(cr), int(cw)))
+            out[p] = {"mtime_ns": int(e["mtime_ns"]), "size": int(e["size"]), "pos": int(e["pos"]),
+                      "head_len": int(e["head_len"]), "head": e["head"], "recs": recs}
+    except FileNotFoundError:
+        out = {}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        log.warning("사용량 캐시가 깨져 무시한다")
+        out = {}
+    with _usage_file_lock:
+        for p, e in out.items():
+            _usage_file_cache.setdefault(p, e)
+        _usage_cache_loaded = True
+    return len(out)
+
+
+def usage_cache_save_throttled():
+    if _usage_cache_dirty and time.time() - _usage_cache_saved_at >= USAGE_CACHE_SAVE_EVERY:
+        usage_cache_save()
+
+
+def usage_prewarm():
+    """서버 시작 뒤 한 번: 디스크 캐시를 불러오고 30d를 계산해 캐시를 데운 뒤 저장한다."""
+    try:
+        with _usage_parse_lock:
+            if not _usage_cache_loaded:
+                usage_cache_load()
+        usage_totals("30d")
+        usage_cache_save()
+    except Exception:  # noqa: BLE001
+        log.exception("사용량 미리 읽기 오류")
 
 
 def _usage_files(root):
@@ -11561,17 +11717,12 @@ def usage_totals(range_name, now=None):
         live.add(path)
         if stt.st_mtime < start_ts:
             continue
-        sig = (stt.st_mtime_ns, stt.st_size)
-        with _usage_file_lock:
-            hit = _usage_file_cache.get(path)
-        if hit and hit[0] == sig:
-            recs = hit[1]
-        else:
-            recs = usage_parse_file(path)
-            if recs is None:
-                continue
-            with _usage_file_lock:
-                _usage_file_cache[path] = (sig, recs)
+        with _usage_parse_lock:
+            if not _usage_cache_loaded:
+                usage_cache_load()
+            recs = _usage_read(path, stt)
+        if recs is None:
+            continue
         for key, ts, model, i, o, cr, cw in recs:
             if ts < start_ts:
                 continue
@@ -11607,6 +11758,7 @@ def api_usage(query):
         raise ApiError(400, "bad_range")
     refresh = (query.get("refresh") or [""])[0] == "1"
     totals, models, days = usage_totals(rng)
+    usage_cache_save_throttled()
     return {"limits": usage_limits(refresh), "range": rng, "totals": totals,
             "by_model": models, "by_day": days}
 
@@ -12747,6 +12899,7 @@ def cmd_serve():
     threading.Thread(target=app.poll_loop, name="poll", daemon=True).start()
     threading.Thread(target=app.screen_poll_loop, name="screen-poll", daemon=True).start()
     threading.Thread(target=updater.run, args=(app.stop,), name="update", daemon=True).start()
+    threading.Thread(target=usage_prewarm, name="usage-prewarm", daemon=True).start()
     try:
         srv.serve_forever()
     finally:
