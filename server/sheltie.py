@@ -11488,6 +11488,151 @@ def usage_limits(refresh=False, now=None):
         return result
 
 
+# ---- 구독 한도 모음(subscriptions): claude(위 limits) + gemini(agy usage) + codex(세션 기록)
+
+USAGE_SUB_FRESH = 60.0
+USAGE_AGY_TIMEOUT = 15.0
+USAGE_CODEX_FILES = 5
+USAGE_CODEX_TAIL = 256 * 1024
+_AGY_SCOPES = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude·GPT"}
+_usage_sub_cache = {}   # provider -> {"at", "next", "value"}
+_usage_sub_lock = threading.Lock()
+
+
+def _usage_sub_item(provider, name, plan, windows, as_of, error=None):
+    return {"provider": provider, "name": name, "plan": plan, "windows": windows, "as_of": as_of, "error": error}
+
+
+def _usage_agy_exe():
+    return shutil.which("agy") or next((p for p in [os.path.expanduser("~/.local/bin/agy")] if os.path.exists(p)), "")
+
+
+def usage_agy(run=None, exe=None):
+    """`agy usage --json`(모델 호출 없음) -> 구독 항목. 실패·버킷 0개는 None."""
+    exe = _usage_agy_exe() if exe is None else exe
+    if not exe:
+        return None
+    try:
+        p = (run or subprocess.run)([exe, "usage", "--json"], capture_output=True, text=True,
+                                    timeout=USAGE_AGY_TIMEOUT, stdin=subprocess.DEVNULL)
+        if p.returncode != 0:
+            return None
+        groups = json.loads(p.stdout)["command"]["data"]["groups"]
+        wins = []
+        for g in groups:
+            gname = str(g.get("name") or "")
+            scope = _AGY_SCOPES.get(gname) or re.sub(r"\s+[Mm]odels$", "", gname) or None
+            for b in g.get("buckets") or []:
+                kind = {"5h": "session", "weekly": "week"}.get(b.get("window"))
+                rem = _usage_num(b.get("remaining_fraction"))
+                if b.get("disabled") or kind is None or rem is None:
+                    continue
+                wins.append({"kind": kind, "scope": scope,
+                             "used_percent": round(min(100.0, max(0.0, (1 - rem) * 100)), 1),
+                             "resets_at": _usage_iso(b.get("reset_time"))})
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not wins:
+        return None
+    order = []
+    for w in wins:
+        if w["scope"] not in order:
+            order.append(w["scope"])
+    wins.sort(key=lambda w: (order.index(w["scope"]), w["kind"] != "session"))  # 그룹 순서 유지, 그룹 안은 5시간 먼저
+    return _usage_sub_item("gemini", "Antigravity", None, wins,
+                           time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+
+def _codex_rate_windows(rl, ts):
+    wins = []
+    for key in ("primary", "secondary"):
+        w = rl.get(key)
+        if not isinstance(w, dict):
+            continue
+        used = _usage_num(w.get("used_percent"))
+        if used is None:
+            continue
+        mins = _usage_num(w.get("window_minutes"))
+        reset = _usage_iso(w.get("resets_at"))
+        rin = _usage_num(w.get("resets_in_seconds"))
+        if reset is None and rin is not None and ts is not None:
+            reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts + rin))
+        wins.append({"kind": "session" if mins is not None and mins <= 600 else "week", "scope": None,
+                     "used_percent": round(min(100.0, max(0.0, float(used))), 1), "resets_at": reset})
+    return wins
+
+
+def usage_codex(home=None):
+    """~/.codex/sessions 최근 파일 끝에서 마지막 rate_limits -> 구독 항목. 창이 없으면 None."""
+    root = os.path.join(home or os.path.expanduser("~"), ".codex", "sessions")
+    files = []
+    try:
+        for dp, _dn, fns in os.walk(root):
+            for fn in fns:
+                if fn.endswith(".jsonl"):
+                    fp = os.path.join(dp, fn)
+                    files.append((os.stat(fp).st_mtime, fp))
+    except OSError:
+        return None
+    files.sort(reverse=True)
+    for _m, fp in files[:USAGE_CODEX_FILES]:
+        try:
+            with open(fp, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - USAGE_CODEX_TAIL))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for ln in reversed(tail.splitlines()):
+            if "rate_limits" not in ln:
+                continue
+            try:
+                rec = json.loads(ln)
+                rl = rec["payload"]["rate_limits"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not isinstance(rl, dict):
+                continue
+            ts_s = rec.get("timestamp")
+            ts = _usage_parse_ts(ts_s) if isinstance(ts_s, str) else None
+            wins = _codex_rate_windows(rl, ts)
+            if wins:
+                plan = rl.get("plan_type")
+                return _usage_sub_item("codex", "Codex", plan if isinstance(plan, str) else None, wins,
+                                       ts_s if isinstance(ts_s, str) else None)
+    return None
+
+
+def _usage_sub_cached(key, fn, refresh, now):
+    with _usage_sub_lock:
+        c = _usage_sub_cache.get(key)
+        if c is not None and not (refresh and now - c["at"] >= USAGE_MIN_REFRESH) and now < c["next"]:
+            return c["value"]
+    try:
+        value = fn()
+    except Exception:  # 하나가 죽어도 나머지는 준다
+        log.exception("usage %s failed", key)
+        value = None
+    with _usage_sub_lock:
+        _usage_sub_cache[key] = {"at": now, "value": value,
+                                 "next": now + (USAGE_SUB_FRESH if value else USAGE_RETRY)}
+    return value
+
+
+def usage_subscriptions(refresh=False, now=None, run=None, exe=None, home=None):
+    now = time.time() if now is None else now
+    lim = usage_limits(refresh)
+    out = [_usage_sub_item("claude", "Claude", lim.get("plan"), lim.get("windows") or [],
+                           time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_usage_limits_cache["at"] or now)),
+                           lim.get("error"))]
+    for key, fn in (("gemini", lambda: usage_agy(run=run, exe=exe)), ("codex", lambda: usage_codex(home=home))):
+        v = _usage_sub_cached(key, fn, refresh, now)
+        if v:
+            out.append(v)
+    return out
+
+
 # ---- 토큰·비용: ~/.claude/projects/**/*.jsonl
 
 _usage_file_cache = {}  # path -> {"mtime_ns", "size", "pos", "head_len", "head", "recs"}
@@ -11759,7 +11904,8 @@ def api_usage(query):
     refresh = (query.get("refresh") or [""])[0] == "1"
     totals, models, days = usage_totals(rng)
     usage_cache_save_throttled()
-    return {"limits": usage_limits(refresh), "range": rng, "totals": totals,
+    return {"limits": usage_limits(refresh), "subscriptions": usage_subscriptions(refresh),
+            "range": rng, "totals": totals,
             "by_model": models, "by_day": days}
 
 
