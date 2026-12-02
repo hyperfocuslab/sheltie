@@ -602,6 +602,17 @@ class AgyAcpTests(hb.HookBase):
         self.assertEqual(self.answer(TID, {"action": "approve", "prompt_id": p["id"]})[0], 200)
         self.done()
 
+    def test_caps_has_cancel_only_while_turn_runs(self):
+        def caps():
+            return [t for t in self.req("GET", "/api/terminals")[1]["terminals"] if t["id"] == TID][0]["caps"]
+        self.new_session("slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        self.assertIn("cancel", caps())
+        self.assertIn("send", caps())
+        self.req("POST", "/api/terminals/%s/cancel" % TID)
+        self.done()
+        self.assertNotIn("cancel", caps())
+
     def test_cancel_running_turn_ends_done_without_notification(self):
         self.new_session("slow")
         wait_for(lambda: self.entries("session/prompt"))

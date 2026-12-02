@@ -10491,6 +10491,8 @@ class App:
                                        else terminal_preview(info, self.home, self.runner))
             if self.hooks.has(tid):
                 item["caps"] = ["send"] if self._hook_can_send(tid) else []
+                if self.agy_acp.busy(tid):
+                    item["caps"].append("cancel")  # 폰 멈춤 버튼: agy ACP 턴이 진행 중일 때만
             else:
                 item["caps"] = list(HOOK_CAPS)
             out.append(item)
