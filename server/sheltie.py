@@ -5372,6 +5372,67 @@ def read_transcript(path, limit=50):
     return turns, cut or size > TRANSCRIPT_TAIL
 
 
+CONTEXT_TAIL = 512 * 1024
+
+
+def _context_tail_lines(path):
+    try:
+        data = read_regular_file(path, CONTEXT_TAIL, tail=True)
+    except OSError:
+        return []
+    return data.decode("utf-8", "replace").split("\n")
+
+
+def claude_context_window(model, used, home):
+    """Claude 맥락 창 크기. 설정 model에 [1m]이 있으면 1M, 모르면 used가 20만을 넘을 때만 1M(넘었다면 1M 창이다)."""
+    setting = None
+    try:
+        with open(os.path.join(home, ".claude", "settings.json"), "rb") as f:
+            d = json.loads(f.read(1 << 20).decode("utf-8", "replace"))
+        if isinstance(d, dict) and isinstance(d.get("model"), str):
+            setting = d["model"]
+    except (OSError, ValueError):
+        pass
+    for m in (setting, model):
+        if isinstance(m, str) and "[1m]" in m.lower():
+            return 1_000_000
+    return 1_000_000 if used > 200_000 else 200_000
+
+
+def claude_context(path, home):
+    """Claude jsonl 끝부분의 마지막 assistant usage -> {used,size,agent} 또는 None."""
+    for line in reversed(_context_tail_lines(path)):
+        rec = _usage_parse_line(line.encode("utf-8"))
+        if rec is None:
+            continue
+        used = rec[3] + rec[5] + rec[6]
+        return {"used": used, "size": claude_context_window(rec[2], used, home), "agent": "claude"}
+    return None
+
+
+def codex_context(path):
+    """Codex rollout 끝부분의 마지막 token_count(info가 null이면 그 앞) -> {used,size,agent} 또는 None."""
+    for line in reversed(_context_tail_lines(path)):
+        if '"token_count"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        p = d.get("payload") if isinstance(d, dict) else None
+        info = p.get("info") if isinstance(p, dict) and p.get("type") == "token_count" else None
+        if not isinstance(info, dict):
+            continue
+        last = info.get("last_token_usage")
+        used = last.get("total_tokens") if isinstance(last, dict) else None  # Codex TUI의 맥락 사용량과 같은 값
+        if not isinstance(used, int) or isinstance(used, bool) or used < 0:
+            continue
+        size = info.get("model_context_window")
+        size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
+        return {"used": used, "size": size, "agent": "codex"}
+    return None
+
+
 # ---------------------------------------------------------------- 목록 미리보기(마지막 응답)
 
 PREVIEW_MAX = 160
@@ -8661,6 +8722,7 @@ class AcpConn:
         self.on_close = on_close
         self.tid = None
         self.sid = None
+        self.usage = None  # 마지막 usage_update {used, size}
         self.closed = threading.Event()
         self._wlock = threading.Lock()
         self._plock = threading.Lock()
@@ -8726,6 +8788,8 @@ class AcpConn:
                 if not isinstance(msg, dict):
                     continue
                 if isinstance(msg.get("method"), str):
+                    if msg["method"] == "session/update" and "id" not in msg:
+                        self._on_update(msg.get("params"))
                     if "id" in msg:
                         threading.Thread(target=self._answer, args=(msg,), name="agy-acp-req", daemon=True).start()
                     continue
@@ -8741,6 +8805,16 @@ class AcpConn:
             pass
         finally:
             self._finish_close()
+
+    def _on_update(self, params):
+        """session/update 알림 중 usage_update(used·size)만 최신값으로 둔다."""
+        u = params.get("update") if isinstance(params, dict) else None
+        if not isinstance(u, dict) or u.get("sessionUpdate") != "usage_update":
+            return
+        used, size = u.get("used"), u.get("size")
+        if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+            ok = isinstance(size, int) and not isinstance(size, bool) and size > 0
+            self.usage = {"used": used, "size": size if ok else None}
 
     def _err_loop(self):
         try:
@@ -8822,6 +8896,14 @@ class AgyAcp:
         with self.lock:
             s = self.sessions.get(tid)
             return bool(s and s["busy"])
+
+    def context(self, tid):
+        """살아 있는 연결이 마지막으로 알린 맥락 사용량 {used,size,agent} 또는 None."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            conn = s.get("conn") if s else None
+        u = getattr(conn, "usage", None) if conn is not None else None
+        return {"used": u["used"], "size": u["size"], "agent": "agy"} if u else None
 
     def _live(self, tid):
         with self.lock:
@@ -10766,31 +10848,55 @@ class App:
         return ("fd", fd, size, real)
 
     def api_transcript(self, tid, limit):
+        out, agent, path = self._transcript(tid, limit)
+        out["context"] = self._context(tid, agent, path)
+        return out
+
+    def _context(self, tid, agent, path):
+        """맥락 크기 {used,size,agent} 또는 None. 읽기 실패가 대화 응답을 깨지 않는다."""
+        try:
+            if agent == "agy":
+                return self.agy_acp.context(tid)
+            if not path or agent not in ("claude", "codex"):
+                return None
+            return claude_context(path, self.home) if agent == "claude" else codex_context(path)
+        except Exception:  # noqa: BLE001
+            log.debug("맥락 크기 읽기 실패 %s", tid, exc_info=True)
+            return None
+
+    def _transcript(self, tid, limit):
+        """(응답 dict, 에이전트 이름, 기록 경로)."""
         try:
             n = int(limit) if limit not in (None, "") else 50
         except ValueError:
             raise ApiError(400, "bad_limit")
         if not 1 <= n <= 200:
             raise ApiError(400, "bad_limit")
+        agent = "claude"
         if self.hooks.has(tid):
             sid, path, sqlite = self._hook_record(tid)
+            try:
+                agent = self.hooks.get(tid)["agent"]
+            except HcError:
+                agent = None
             if sqlite and path:
                 turns, cut = read_opencode_transcript(path, sid, n)
-                return {"session_id": sid, "turns": turns, "truncated": cut}
+                return {"session_id": sid, "turns": turns, "truncated": cut}, agent, None
         else:
             info = self.require_claude(tid)
+            agent = agent_kind(info)
             sid, path = find_agent_transcript(info, self.home, runner=self.runner)
-            reader = agent_spec(agent_kind(info)).get("read")  # 기록이 jsonl이 아닌 에이전트(OpenCode SQLite)
+            reader = agent_spec(agent).get("read")  # 기록이 jsonl이 아닌 에이전트(OpenCode SQLite)
             if reader and path:
                 turns, cut = reader(path, sid, n)
-                return {"session_id": sid, "turns": turns, "truncated": cut}
+                return {"session_id": sid, "turns": turns, "truncated": cut}, agent, None
         if not path:
-            return {"session_id": sid, "turns": [], "truncated": False}
+            return {"session_id": sid, "turns": [], "truncated": False}, agent, None
         try:
             turns, cut = read_transcript(path, n)
         except OSError:
-            return {"session_id": sid, "turns": [], "truncated": False}
-        return {"session_id": sid, "turns": turns, "truncated": cut}
+            return {"session_id": sid, "turns": [], "truncated": False}, agent, None
+        return {"session_id": sid, "turns": turns, "truncated": cut}, agent, path
 
     # --- 폴더·새 에이전트
     def api_folders(self, rel):
