@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.38"
+SERVER_VERSION = "1.0.39"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -9741,12 +9741,21 @@ class AcpManager:
         """살아 있는 연결이 아는 {mode, model}(모르면 None)."""
         with self.lock:
             s = self.sessions.get(tid)
-            conn = s.get("conn") if s else None
             agent = s.get("agent", "agy") if s else None
-        m = getattr(conn, "mode", None) if conn is not None else None
-        model = getattr(conn, "model", None) if conn is not None else None
+            m, model = self._seen(s) if s else (None, None)
         m = ACP_MODE_VIEW.get(agent, {}).get(m, m) if isinstance(m, str) else None
-        return {"mode": m, "model": model if isinstance(model, str) else None}
+        return {"mode": m, "model": model}
+
+    @staticmethod
+    def _seen(s):
+        """(모드 id, 모델 이름): 살아 있는 연결 값, 연결이 없으면(서버 재시작·프로세스 끝) 마지막으로 본 값. self.lock 안에서."""
+        conn = s.get("conn")
+        if conn is not None:
+            m, model = getattr(conn, "mode", None), getattr(conn, "model", None)
+            s["seen_mode"] = m if isinstance(m, str) else s.get("seen_mode")
+            s["seen_model"] = model if isinstance(model, str) else s.get("seen_model")
+        ok = lambda v: v if isinstance(v, str) and 0 < len(v) <= 128 else None  # noqa: E731
+        return ok(s.get("seen_mode")), ok(s.get("seen_model"))
 
     def title(self, tid):
         """첫 글로 정한 세션 제목 또는 None."""
@@ -10393,8 +10402,8 @@ class AcpManager:
         if not self.state_path:
             return
         with self.lock:
-            out = {t: {"agent": s.get("agent", "agy"), "session_id": s["sid"], "cwd": s["cwd"],
-                       "last": s.get("wall") or self.wall(), "title": s.get("title")}
+            out = {t: dict(zip(("mode", "model"), self._seen(s)), agent=s.get("agent", "agy"), session_id=s["sid"],
+                           cwd=s["cwd"], last=s.get("wall") or self.wall(), title=s.get("title"))
                    for t, s in self.sessions.items() if s.get("sid") and s.get("cwd")}
         data = {"version": 1, "sessions": out, "claude_windows": dict(CLAUDE_CONTEXT_SEEN)}
         with self._save_lock:
@@ -10445,7 +10454,8 @@ class AcpManager:
                     continue
                 self.sessions[tid] = {"agent": agent, "conn": None, "sid": sid, "cwd": cwd, "busy": False,
                                       "last": self.clock(), "wall": last, "holds": [], "cancel": False,
-                                      "transcript": None, "title": title}
+                                      "transcript": None, "title": title,
+                                      "seen_mode": e.get("mode"), "seen_model": e.get("model")}
             app.hooks.touch(tid, agent, self._hook_body(tid, agent, sid, cwd), app.home)
             with app.hooks.lock:
                 hs = app.hooks.sessions.get(tid)

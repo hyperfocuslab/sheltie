@@ -464,6 +464,12 @@ class RecordTests(MoreBase):
                 self.fin()
                 st = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["status"]
                 self.assertEqual((st["permission_mode"], st["model_label"]), (mode, model))
+                self.app.acp.save()
+                self.app.acp.shutdown()  # 서버 재시작: 연결 없이 저장 파일에서 되살려도 마지막 값이 남는다
+                self.app.acp.sessions.clear()
+                self.assertEqual(self.app.acp.restore(), 1)
+                st = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["status"]
+                self.assertEqual((st["permission_mode"], st["model_label"]), (mode, model))
                 self.app.acp.shutdown()
                 self.app.hooks.sessions.clear()
                 self.app.acp.sessions.clear()
