@@ -162,7 +162,9 @@ svg { display: block; flex: none; }
 .m-title h1 { margin: 0; font-size: var(--fs-title); font-weight: var(--fw-semibold); color: var(--strong); line-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub { font-size: var(--fs-meta); color: var(--dim); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub .sep { margin: 0 var(--s1); }
-.ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); row-gap: var(--s1); padding: 0 var(--s5) var(--s3); color: var(--dim); font-size: var(--fs-meta); }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s4); margin-top: var(--s2); padding: 0 var(--s4); }
+.foot .hint { margin: 0 0 0 auto; padding: 0; }
+.ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); row-gap: var(--s1); min-width: 0; color: var(--dim); font-size: var(--fs-meta); }
 .ctx .bar { width: 160px; margin: 0; flex: none; }
 .ctx b { font-weight: var(--fw-medium); color: var(--text); font-variant-numeric: tabular-nums; }
 .ctx-pct { font-variant-numeric: tabular-nums; }
@@ -291,7 +293,7 @@ textarea.field { resize: none; overflow: hidden; min-height: 120px; line-height:
   .app[data-view="list"] .main { display: none; }
   .m-head .back { display: grid; place-items: center; width: 32px; height: 32px; margin-left: calc(var(--s2) * -1); }
   .m-head { padding: var(--s3) var(--s4); }
-  .ctx { padding: 0 var(--s4) var(--s3); }
+  .foot { padding: 0 var(--s2); }
   .ctx .bar { width: 96px; }
   .ctx-st { flex-basis: 100%; }
   .col { padding: var(--s4); }

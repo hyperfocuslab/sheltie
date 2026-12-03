@@ -189,7 +189,8 @@
     const sp = A.statusParts(tr.status);
     const stLine = sp.length ? `<span class="ctx-st">${sp.map(esc).join('<span class="sep">·</span>')}</span>` : "";
     const over = cp > 100 ? " over" : "";
-    html += c ? `<div class="ctx"><span class="ctx-use${over}">맥락 <b>${fmtK(c.used)} / ${fmtK(c.size)}</b></span><div class="bar ${level(cp)}" role="meter" aria-valuenow="${cp}" aria-valuemin="0" aria-valuemax="100" aria-label="맥락 사용량"><i data-w="${Math.min(cp, 100)}"></i></div><span class="ctx-pct${over}">${cp}%</span>${stLine}</div>` : `<div class="ctx">${stLine}</div>`;
+    // 맥락·모델·권한 모드는 입력창 바로 아래 줄(Enter 안내는 그 줄 오른쪽)
+    const ctxHtml = c ? `<div class="ctx"><span class="ctx-use${over}">맥락 <b>${fmtK(c.used)} / ${fmtK(c.size)}</b></span><div class="bar ${level(cp)}" role="meter" aria-valuenow="${cp}" aria-valuemin="0" aria-valuemax="100" aria-label="맥락 사용량"><i data-w="${Math.min(cp, 100)}"></i></div><span class="ctx-pct${over}">${cp}%</span>${stLine}</div>` : (stLine ? `<div class="ctx">${stLine}</div>` : "");
 
     html += '<div class="scroll" id="scroll"><div class="col">';
     if (!tr.loaded) html += `<div aria-busy="true">${skel([40, 90, 75])}</div>`;
@@ -217,7 +218,7 @@
     html += `<div class="composer"><textarea id="msg" rows="1" placeholder="답장" aria-label="답장" autocomplete="off" autocorrect="off" spellcheck="false" writingsuggestions="false" data-gramm="false"></textarea>
       ${canStop ? `<button class="stop" data-act="stop" aria-label="멈춤">${I.stop}멈춤</button>` : ""}
       <button class="send" data-act="send" aria-label="보내기" disabled>${I.up}</button></div>
-      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div></div>`;
+      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : ""}<div class="foot">${ctxHtml}${S.notice ? "" : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div></div></div>`;
     const changed = swap(el, html, keepForm);
     hydrateImages(t.id);
     const ta = $("#msg");
