@@ -118,6 +118,31 @@ test("statusParts: 모델·노력·캐시·권한 모드, 모르는 값과 없�
   assert.deepStrictEqual(A.statusParts(undefined), []);
 });
 
+test("setConfig: POST /config 에 kind·value, bad_value 는 한국어", async () => {
+  const f = fakeFetch(() => ({ status: 200, body: { ok: true, status: { permission_mode: "plan" } } }));
+  const c = A.createClient({ fetch: f, storage: mem() });
+  const r = await c.setConfig("h1", "mode", "https://x/#plan");
+  assert.equal(`${f.calls[0].init.method} ${f.calls[0].url}`, "POST /api/terminals/h1/config");
+  assert.deepEqual(JSON.parse(f.calls[0].init.body), { kind: "mode", value: "https://x/#plan" });
+  assert.equal(r.status.permission_mode, "plan");
+  const bad = A.createClient({ fetch: fakeFetch(() => ({ status: 400, body: { error: "bad_value" } })), storage: mem() });
+  await assert.rejects(() => bad.setConfig("h1", "mode", "x"), (e) => A.errorText(e) === "고를 수 없는 값입니다.");
+});
+
+test("statusItems: 고를 수 있는 종류는 칩(한국어 라벨, 권한 무시는 danger), 나머지는 글자", () => {
+  const st = { model_label: "Opus 5.5", cache_hit: 90, permission_mode: "default", effort: null, choices: {
+    model: { current: "default", options: [{ value: "default", label: "Opus 5.5 (기본)" }, { value: "sonnet", label: "Sonnet" }] },
+    effort: { current: "high", options: [{ value: "high", label: "High" }, { value: "turbo", label: "Turbo" }] },
+    mode: { current: "x#agent", options: [{ value: "x#agent", view: "default", label: "Agent" }, { value: "x#auto", view: "bypassPermissions", label: "Autopilot" }, { value: "y", view: "y", label: "Odd" }] } } };
+  const it = A.statusItems(st);
+  assert.deepStrictEqual(it.map((i) => [i.kind || null, i.text]), [["model", "Opus 5.5"], ["effort", "노력 높음"], [null, "캐시 90%"], ["mode", "매번 묻기"]]);
+  assert.deepStrictEqual(it[1].items.map((o) => o.label), ["높음", "Turbo"]);
+  assert.deepStrictEqual(it[3].items.map((o) => [o.label, o.checked, o.danger]), [["매번 묻기", true, false], ["권한 무시", false, true], ["Odd", false, false]]);
+  assert.deepStrictEqual(A.statusParts(st), ["캐시 90%"]);
+  // 선택지가 1개뿐이면 칩이 아니라 지금처럼 글자
+  assert.deepStrictEqual(A.statusParts({ model_label: "M", choices: { model: { current: "a", options: [{ value: "a", label: "A" }] } } }), ["M"]);
+});
+
 test("groupSessions: 최근 활동순(폴더·세션), 대기 폴더는 맨 위, 시각 없는 세션은 뒤", () => {
   const T = (id, state, rel, ms) => A.normalizeTerminal({ id, title: id, state, status: { state }, cwd_rel: rel, status_ms: ms, caps: [] });
   const list = [T("old", "idle", "x", 1000), T("new", "done", "y", 5000), T("mid", "idle", "x", 3000), T("none", "idle", "x"),

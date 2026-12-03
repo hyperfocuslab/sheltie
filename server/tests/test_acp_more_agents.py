@@ -720,3 +720,255 @@ class SessionViewUnitTests(unittest.TestCase):
         conn._on_update({"update": {"sessionUpdate": "config_option_update", "configOptions": [
             {"id": "mode", "category": "mode", "currentValue": "plan"}]}})
         self.assertEqual((conn.mode, conn.model), ("plan", "Big Pickle"))
+
+
+class ConfigTests(MoreBase):
+    """웹에서 ACP 세션의 모델·노력·권한 모드 고르기(status.choices, POST /config)와 사용자 선택 다시 적용."""
+
+    def st(self):
+        return self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["status"]
+
+    def config(self, kind, value):
+        return self.req("POST", "/api/terminals/%s/config" % self.tid, {"kind": kind, "value": value})
+
+    def drop_conn(self):
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+
+    def use_claude(self):
+        p = mock.patch.dict(os.environ, {"FAKE_ACP_STYLE": "", "FAKE_ACP_CONFIG": "1", "FAKE_ACP_MODE": "default",
+                                         "FAKE_ACP_SID": ta.SID})
+        p.start()
+        self.addCleanup(p.stop)
+        self.tid, self.sid = ta.TID, ta.SID
+
+    def test_choices_shape(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        ch = self.st()["choices"]
+        self.assertEqual(set(ch), {"mode"})  # allow_all은 권한 모드가 아니다, 모델 선택지 없음
+        self.assertEqual(ch["mode"]["current"], ta_mode("agent"))
+        self.assertEqual(ch["mode"]["id"], None)
+        self.assertEqual([(o["value"], o["view"], o["label"]) for o in ch["mode"]["options"]],
+                         [(ta_mode("agent"), "default", "Agent"), (ta_mode("plan"), "plan", "Plan"),
+                          (ta_mode("autopilot"), "bypassPermissions", "Autopilot")])
+        self.app.acp.shutdown()
+        self.app.hooks.sessions.clear()
+        self.app.acp.sessions.clear()
+        os.remove(self.log)
+        self.use("opencode")
+        self.go("opencode", "안녕")
+        self.fin()
+        ch = self.st()["choices"]
+        self.assertEqual(ch["model"], {"current": "opencode/big-pickle", "id": "model", "options": [
+            {"value": "opencode/big-pickle", "label": "Big Pickle"},
+            {"value": "opencode/flint-40b-free", "label": "Flint 40B Free"}]})
+        self.assertEqual(ch["mode"], {"current": "build", "id": "mode", "options": [
+            {"value": "build", "label": "build", "view": "default"}, {"value": "plan", "label": "plan", "view": "plan"}]})
+
+    def test_claude_model_default_label_and_effort(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        ch = self.st()["choices"]
+        self.assertEqual(ch["model"]["options"][0], {"value": "default", "label": "Opus 5.5 (기본)"})
+        self.assertEqual((ch["effort"]["id"], ch["effort"]["current"]), ("effort", "high"))
+        self.assertEqual([o["view"] for o in ch["mode"]["options"]],
+                         ["default", "acceptEdits", "plan", "bypassPermissions"])
+        code, res = self.config("effort", "max")
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.entries("session/set_config_option")[-1]["params"],
+                         {"sessionId": ta.SID, "configId": "effort", "value": "max"})
+        self.assertEqual(res["status"]["choices"]["effort"]["current"], "max")
+        code, res = self.config("mode", "bypassPermissions")
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.entries("session/set_mode")[-1]["params"],
+                         {"sessionId": ta.SID, "modeId": "bypassPermissions"})
+        self.assertEqual(res["status"]["permission_mode"], "bypassPermissions")
+
+    def test_set_mode_and_model(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        code, res = self.config("mode", ta_mode("autopilot"))
+        self.assertEqual(code, 200, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.entries("session/set_mode")[-1]["params"],
+                         {"sessionId": UUID, "modeId": ta_mode("autopilot")})  # modes가 있으면 set_mode
+        self.assertEqual(self.entries("session/set_config_option"), [])
+        self.assertEqual(res["status"]["permission_mode"], "bypassPermissions")
+        self.assertEqual(res["status"]["choices"]["mode"]["current"], ta_mode("autopilot"))
+        self.assertEqual(self.st()["choices"]["mode"]["current"], ta_mode("autopilot"))
+        self.assertIn("acp 설정 %s mode=%s" % (self.tid, ta_mode("autopilot")), self.logged)
+        self.app.acp.sessions[self.tid]["conn"].request = mock.Mock(side_effect=hr.AcpError("Invalid params", -32602))
+        self.assertEqual(self.config("mode", ta_mode("plan"))[1]["error"], "config_failed")
+        self.assertEqual(self.st()["choices"]["mode"]["current"], ta_mode("autopilot"))  # 실패하면 그대로
+        self.app.acp.shutdown()
+        self.app.hooks.sessions.clear()
+        self.app.acp.sessions.clear()
+        os.remove(self.log)
+        self.use("opencode")
+        self.go("opencode", "안녕")
+        self.fin()
+        code, res = self.config("model", "opencode/flint-40b-free")
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.entries("session/set_config_option")[-1]["params"],
+                         {"sessionId": OC_SID, "configId": "model", "value": "opencode/flint-40b-free"})
+        self.assertEqual(res["status"]["model_label"], "Flint 40B Free")
+        self.assertEqual(res["status"]["choices"]["model"]["current"], "opencode/flint-40b-free")
+        code, res = self.config("mode", "plan")  # modes가 없으면 configOptions의 mode
+        self.assertEqual(code, 200, res)
+        self.assertEqual(self.entries("session/set_config_option")[-1]["params"],
+                         {"sessionId": OC_SID, "configId": "mode", "value": "plan"})
+        self.assertEqual(res["status"]["permission_mode"], "plan")
+
+    def test_user_bypass_reapplied_after_reconnect_by_message(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", ta_mode("autopilot"))[0], 200)
+        self.drop_conn()
+        # 다시 열 때 에이전트가 autopilot을 알려도 guard가 먼저 agent로 되돌리고, 그 뒤 사용자 선택을 다시 적용한다
+        with mock.patch.dict(os.environ, {"FAKE_ACP_MODE": ta_mode("autopilot")}):
+            self.assertEqual(self.say("둘")[0], 200)
+            wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        pids = [r["pid"] for r in self.entries(event="start")]
+        self.assertEqual(len(set(pids)), 2)
+        later = [r["params"]["modeId"] for r in self.entries("session/set_mode") if r["pid"] == pids[-1]]
+        self.assertEqual(later, [ta_mode("agent"), ta_mode("autopilot")])
+        meths = [r["method"] for r in self.entries() if r.get("event") == "in" and r["pid"] == pids[-1]]
+        self.assertLess(meths.index("session/set_mode"), meths.index("session/prompt"))
+        self.assertEqual(self.st()["permission_mode"], "bypassPermissions")
+
+    def test_unchosen_bypass_still_guarded(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.drop_conn()
+        with mock.patch.dict(os.environ, {"FAKE_ACP_MODE": ta_mode("autopilot")}):
+            self.assertEqual(self.say("둘")[0], 200)
+            wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual([r["params"]["modeId"] for r in self.entries("session/set_mode")], [ta_mode("agent")])
+        self.assertEqual(self.st()["permission_mode"], "default")
+
+    def test_config_reopens_closed_session_and_reapplies(self):
+        self.use("opencode")
+        self.go("opencode", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "plan")[0], 200)
+        self.drop_conn()
+        code, res = self.config("model", "opencode/flint-40b-free")
+        self.assertEqual(code, 200, res)
+        pids = [r["pid"] for r in self.entries(event="start")]
+        self.assertEqual(len(set(pids)), 2)
+        later = [r for r in self.entries() if r.get("event") == "in" and r["pid"] == pids[-1]]
+        self.assertEqual([r["method"] for r in later], ["initialize", "session/load", "session/set_config_option",
+                                                         "session/set_config_option"])
+        self.assertEqual([r["params"]["configId"] for r in later[2:]], ["mode", "model"])
+        self.assertEqual(self.entries("session/prompt")[-1:], self.entries("session/prompt")[:1])  # 턴은 안 보낸다
+        self.assertFalse(self.app.acp.busy(self.tid))
+        self.assertEqual(self.status(self.tid)["state"], "done")
+        self.assertEqual((res["status"]["permission_mode"], res["status"]["choices"]["model"]["current"]),
+                         ("plan", "opencode/flint-40b-free"))
+        # 다음 글은 새로 연 연결을 그대로 쓴다
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual(len({r["pid"] for r in self.entries(event="start")}), 2)
+
+    def test_reapply_failure_still_opens(self):
+        self.use("opencode")
+        self.go("opencode", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "plan")[0], 200)
+        self.drop_conn()
+        with mock.patch.dict(os.environ, {"FAKE_ACP_NO_SET_CONFIG": "1"}):
+            self.assertEqual(self.say("둘")[0], 200)
+            wait_for(lambda: len(self.entries("session/prompt")) == 2)
+            self.fin()
+        self.assertIsNone(self.status(self.tid).get("msg"))
+        self.assertTrue(any(m.startswith("acp 설정 다시 적용 실패 %s mode=plan" % self.tid) for m in self.logged))
+
+    def test_saved_and_restored(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", ta_mode("plan"))[0], 200)
+        with open(self.app.acp.state_path, encoding="utf-8") as f:
+            saved = json.load(f)["sessions"][self.tid]
+        self.assertEqual(saved["user_set"], {"mode": ta_mode("plan")})
+        self.assertEqual(len(saved["choices"]["mode"]["options"]), 3)
+        self.app.acp.shutdown()
+        self.app.acp.sessions.clear()
+        self.assertEqual(self.app.acp.restore(), 1)
+        ch = self.st()["choices"]
+        self.assertEqual((ch["mode"]["current"], len(ch["mode"]["options"])), (ta_mode("plan"), 3))
+        self.assertEqual(self.app.acp.sessions[self.tid]["user_set"], {"mode": ta_mode("plan")})
+        # 되살린 뒤 다음 글: 다시 열고 사용자 선택(plan)을 다시 적용한다
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual(self.entries("session/set_mode")[-1]["params"]["modeId"], ta_mode("plan"))
+
+    def test_bad_value_and_not_acp(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "nope"), (400, {"error": "bad_value"}))
+        self.assertEqual(self.config("model", "x"), (400, {"error": "bad_value"}))  # copilot은 모델 선택지가 없다
+        self.assertEqual(self.config("speed", "fast"), (400, {"error": "bad_value"}))
+        self.assertEqual(self.req("POST", "/api/terminals/%s/config" % self.tid, {"kind": "mode"}),
+                         (400, {"error": "bad_value"}))
+        self.assertEqual(self.req("POST", "/api/terminals/h000000000000/config",
+                                  {"kind": "mode", "value": "x"})[0], 404)
+        self.app.acp.shutdown()
+        self.app.acp.sessions.pop(self.tid)  # 훅 세션만 남은 것(PC 터미널에서 띄운 세션과 같다)
+        self.assertEqual(self.config("mode", ta_mode("plan")), (409, {"error": "unsupported"}))
+        self.assertEqual(self.entries("session/set_mode"), [])
+
+
+class ChoicesUnitTests(unittest.TestCase):
+    def test_clean_limits(self):
+        long = "x" * 129
+        data = {"mode": {"current": "a", "id": None, "options": [{"value": "a"}, {"value": long}, {"value": 3},
+                                                                  "junk", {"value": "a"}, {"value": "b", "label": long}]},
+                "model": {"current": "m", "options": [{"value": "m%d" % i} for i in range(60)]},
+                "effort": {"current": "low", "options": [{"value": "low"}]},
+                "speed": {"current": "x", "options": [{"value": "x"}, {"value": "y"}]}}
+        out = hr.acp_clean_choices("qwen", data)
+        self.assertEqual(set(out), {"mode", "model"})  # 선택지 1개(effort)와 모르는 종류는 뺀다
+        self.assertEqual(out["mode"]["options"], [{"value": "a", "label": "a", "view": "a"},
+                                                  {"value": "b", "label": "x" * 128, "view": "b"}])
+        self.assertEqual(len(out["model"]["options"]), 40)
+        self.assertEqual(hr.acp_clean_choices("qwen", "junk"), {})
+        self.assertEqual(hr.acp_clean_user_set({"mode": "yolo", "model": long, "x": "y"}), {"mode": "yolo"})
+
+    def test_views_and_models_fallback(self):
+        ch = hr.acp_choices("qwen", {"currentModeId": "auto", "availableModes": [
+            {"id": m, "name": m.title()} for m in ("plan", "default", "auto-edit", "auto", "yolo")]}, None,
+            {"currentModelId": "a", "availableModels": [{"modelId": "a", "name": "A"}, {"modelId": "b"}]})
+        self.assertEqual([o["view"] for o in ch["mode"]["options"]],
+                         ["plan", "default", "acceptEdits", "auto", "bypassPermissions"])
+        self.assertEqual(ch["model"], {"current": "a", "id": None,
+                                       "options": [{"value": "a", "label": "A"}, {"value": "b", "label": "b"}]})
+        g = hr.acp_choices("gemini", {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "yolo"}]},
+                           None, None, mode_now="yolo")
+        self.assertEqual((g["mode"]["current"], g["mode"]["options"][1]["view"]), ("yolo", "bypassPermissions"))
+
+    def test_conn_tracks_updates(self):
+        conn = object.__new__(hr.AcpConn)
+        conn.mode, conn.model, conn.usage = None, None, None
+        conn.learn({"configOptions": [{"id": "reasoning_effort", "category": "thought_level", "currentValue": "medium",
+                                       "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}]}]})
+        self.assertEqual(conn.choices("codex")["effort"]["current"], "medium")
+        conn._on_update({"update": {"sessionUpdate": "config_option_update", "configOptions": [
+            {"id": "reasoning_effort", "category": "thought_level", "currentValue": "low",
+             "options": [{"value": "low"}, {"value": "medium"}]}]}})
+        self.assertEqual(conn.choices("codex")["effort"]["current"], "low")
+        conn.learn({"modes": {"currentModeId": "read-only", "availableModes": [{"id": "read-only"},
+                                                                               {"id": "agent-full-access"}]}})
+        conn._on_update({"update": {"sessionUpdate": "current_mode_update", "currentModeId": "agent-full-access"}})
+        self.assertEqual(conn.choices("codex")["mode"]["current"], "agent-full-access")

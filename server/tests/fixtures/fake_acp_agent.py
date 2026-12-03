@@ -10,7 +10,9 @@ FAKE_ACP_STYLE(copilot·opencode·qwen·gemini·cursor)이면 CLI 자체 ACP(202
 modes·configOptions, "perm"은 그 에이전트의 권한 요청 선택지(optionId)로 묻는다. opencode는 fs/write_text_file 요청,
 qwen은 craft/drainMidTurnQueue 요청과 qwen/notify 알림을 먼저 보낸다(우리 답은 event "reply"로 남김).
 FAKE_ACP_ALLOW_ALL(copilot allow_all 현재 값), FAKE_ACP_NO_SET_CONFIG(set_config_option 거절), FAKE_ACP_SIZE(usage size),
-FAKE_ACP_DIE_ONCE(파일 경로: 처음 한 번은 initialize 전에 끝남)."""
+FAKE_ACP_DIE_ONCE(파일 경로: 처음 한 번은 initialize 전에 끝남), FAKE_ACP_CONFIG(스타일 없는 Claude 모양에 모델·노력
+configOptions를 더함). session/set_mode·set_config_option으로 바꾼 값은 이 프로세스 안에서 기억해 다음 응답에 싣는다
+(set_config_option 응답은 실측처럼 전체 configOptions)."""
 import json
 import os
 import signal
@@ -48,6 +50,7 @@ out_lock = threading.Lock()
 cancel = threading.Event()
 waiters = {}
 nperm = [0]
+chosen = {}  # set_mode("$mode")·set_config_option(configId)으로 바꾼 값
 
 
 def log(rec):
@@ -62,19 +65,46 @@ def send(obj):
         sys.stdout.flush()
 
 
+def cur(cid, default):
+    return chosen.get(cid, default)
+
+
+def config_options():
+    m = cur("$mode", os.environ.get("FAKE_ACP_MODE") or STYLE_MODE.get(STYLE))
+    if STYLE == "copilot":  # 실측 1.0.114: modes 셋과 같은 mode 설정, allow_all
+        return [{"type": "select", "id": "mode", "category": "mode", "currentValue": cur("mode", m),
+                 "options": [{"value": COPILOT_MODE + k, "name": k.title()} for k in ("agent", "plan", "autopilot")]},
+                {"type": "select", "id": "allow_all", "name": "Allow all", "category": "permissions",
+                 "currentValue": cur("allow_all", os.environ.get("FAKE_ACP_ALLOW_ALL", "off")),
+                 "options": [{"value": "off"}, {"value": "auto"}, {"value": "on"}]}]
+    if STYLE == "opencode":
+        return [{"id": "model", "category": "model", "type": "select", "currentValue": cur("model", "opencode/big-pickle"),
+                 "options": [{"value": "opencode/big-pickle", "name": "OpenCode/Big Pickle"},
+                             {"value": "opencode/flint-40b-free", "name": "OpenCode/Flint 40B Free"}]},
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": cur("mode", "build"),
+                 "options": [{"value": "build", "name": "build"}, {"value": "plan", "name": "plan"}]}]
+    if not STYLE and os.environ.get("FAKE_ACP_CONFIG"):  # claude-agent-acp 모양(model default의 description이 실제 모델)
+        return [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": cur("model", "default"),
+                 "options": [{"value": "default", "name": "Default (recommended)", "description": "Opus 5.5"},
+                             {"value": "sonnet", "name": "Sonnet"}, {"value": "haiku", "name": "Haiku"}]},
+                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                 "currentValue": cur("effort", "high"),
+                 "options": [{"value": v, "name": v.title()} for v in ("low", "medium", "high", "xhigh", "max")]}]
+    return None
+
+
 def modes():
-    m = os.environ.get("FAKE_ACP_MODE") or STYLE_MODE.get(STYLE)
-    out = {"modes": {"currentModeId": m, "availableModes": [{"id": m}]}} if m else {}
+    m = cur("$mode", os.environ.get("FAKE_ACP_MODE") or STYLE_MODE.get(STYLE))
+    avail = [{"id": m}]
     if STYLE == "copilot":
-        out["configOptions"] = [{"type": "select", "id": "mode", "category": "mode", "currentValue": m},
-                                {"type": "select", "id": "allow_all", "name": "Allow all",
-                                 "currentValue": os.environ.get("FAKE_ACP_ALLOW_ALL", "off"),
-                                 "options": [{"value": "off"}, {"value": "auto"}, {"value": "on"}]}]
-    elif STYLE == "opencode":
-        out["configOptions"] = [{"id": "model", "category": "model", "type": "select", "currentValue": "opencode/big-pickle",
-                                 "options": [{"value": "opencode/big-pickle", "name": "OpenCode/Big Pickle"}]},
-                                {"id": "mode", "category": "mode", "type": "select", "currentValue": "build"}]
-    elif STYLE == "cursor":
+        avail = [{"id": COPILOT_MODE + k, "name": k.title()} for k in ("agent", "plan", "autopilot")]
+    elif not STYLE and os.environ.get("FAKE_ACP_CONFIG"):
+        avail = [{"id": k, "name": n} for k, n in (("default", "Manual"), ("acceptEdits", "Accept Edits"),
+                                                   ("plan", "Plan"), ("bypassPermissions", "Bypass Permissions"))]
+    out = {"modes": {"currentModeId": m, "availableModes": avail}} if m else {}
+    if config_options() is not None:
+        out["configOptions"] = config_options()
+    if STYLE == "cursor":
         out["models"] = {"currentModelId": "grok-4.7[fast=true]",
                          "availableModels": [{"modelId": "grok-4.7[fast=true]", "name": "grok-4.7"}]}
     return out
@@ -207,11 +237,13 @@ def main():
             if os.environ.get("FAKE_ACP_NO_SET_CONFIG"):
                 send({"id": m["id"], "error": {"code": -32602, "message": "Invalid params"}})
             else:
-                send({"id": m["id"], "result": {"configOptions": []}})
+                chosen[m["params"]["configId"]] = m["params"]["value"]
+                send({"id": m["id"], "result": {"configOptions": config_options() or []}})
         elif meth == "session/set_mode":
             if os.environ.get("FAKE_ACP_NO_SET_MODE"):
                 send({"id": m["id"], "error": {"code": -32602, "message": "Invalid params"}})
             else:
+                chosen["$mode"] = m["params"]["modeId"]
                 send({"id": m["id"], "result": {}})
         elif meth == "session/prompt":
             threading.Thread(target=turn, args=(m["id"], m["params"]), daemon=True).start()

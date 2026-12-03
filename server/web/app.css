@@ -162,15 +162,29 @@ svg { display: block; flex: none; }
 .m-title h1 { margin: 0; font-size: var(--fs-title); font-weight: var(--fw-semibold); color: var(--strong); line-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub { font-size: var(--fs-meta); color: var(--dim); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub .sep { margin: 0 var(--s1); }
-.foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s4); margin-top: var(--s2); padding: 0 var(--s4); }
-.foot .hint { margin: 0 0 0 auto; padding: 0; }
-.ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); row-gap: var(--s1); min-width: 0; color: var(--dim); font-size: var(--fs-meta); }
-.ctx .bar { width: 160px; margin: 0; flex: none; }
+/* 넓은 창: 맥락·상태와 Enter 안내를 한 줄에. 좁아지면 안내가 먼저 줄고(누를 수 있는 칩을 가리지 않게) 그다음 상태가 말줄임 */
+.foot { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--s1) var(--s4); margin-top: var(--s2); padding: 0 var(--s4); }
+.foot .hint { margin: 0 0 0 auto; padding: 0; flex: 0 1000 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ctx { display: flex; flex-wrap: nowrap; flex: 1 1 auto; align-items: center; gap: var(--s3); row-gap: var(--s1); min-width: 0; color: var(--dim); font-size: var(--fs-meta); }
+.ctx .bar { width: 160px; margin: 0; flex: 0 100 160px; min-width: 48px; }  /* 줄이 좁으면 막대가 먼저 준다 */
 .ctx b { font-weight: var(--fw-medium); color: var(--text); font-variant-numeric: tabular-nums; }
 .ctx-pct { font-variant-numeric: tabular-nums; }
+.ctx-use, .ctx-pct { flex: none; white-space: nowrap; }
 .ctx .over, .ctx .over b { color: var(--danger); }
 .ctx-st { min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .ctx-st .sep { margin: 0 var(--s1); }
+/* 고를 수 있는 모델·노력·권한: 글자와 같은 톤, 누를 수 있다는 건 hover 배경으로만 */
+.chip-st { display: inline; padding: 1px var(--s1); margin: 0 calc(var(--s1) * -1); border-radius: var(--r-md); color: inherit; font-size: inherit; line-height: inherit; }
+.chip-st:hover:not(:disabled), .chip-st[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.chip-st:disabled { opacity: 1; cursor: progress; }
+.dock-in { position: relative; }
+.cmenu { position: absolute; z-index: 20; min-width: 168px; max-width: min(360px, calc(100vw - var(--s4))); max-height: 50vh; overflow-y: auto; padding: var(--s1); border-radius: var(--r-md); background: var(--elevated); border: var(--hair) solid var(--line-strong); font-size: var(--fs-ui); }
+.cmenu button { display: flex; align-items: center; gap: var(--s2); width: 100%; min-height: 32px; padding: var(--s1) var(--s3) var(--s1) var(--s2); border-radius: var(--r-md); color: var(--text); white-space: nowrap; }
+.cmenu button span { overflow: hidden; text-overflow: ellipsis; }
+.cmenu button:hover, .cmenu button:focus-visible { background: var(--hover); outline: 0; }
+.cmenu button .ico { visibility: hidden; color: var(--accent); }
+.cmenu button[aria-checked="true"] .ico { visibility: visible; }
+.cmenu button.danger { color: var(--danger); }
 .scroll { flex: 1; overflow-y: auto; min-height: 0; border-top: var(--hair) solid var(--line); }
 .col { max-width: var(--col); margin: 0 auto; padding: var(--s5) var(--s5) var(--s4); }
 .turn { margin-bottom: var(--s5); }
@@ -294,7 +308,8 @@ textarea.field { resize: none; overflow: hidden; min-height: 120px; line-height:
   .m-head .back { display: grid; place-items: center; width: 32px; height: 32px; margin-left: calc(var(--s2) * -1); }
   .m-head { padding: var(--s3) var(--s4); }
   .foot { padding: 0 var(--s2); }
-  .ctx .bar { width: 96px; }
+  .ctx { flex-wrap: wrap; }
+  .ctx .bar { width: 96px; flex-basis: 96px; }
   .ctx-st { flex-basis: 100%; }
   .col { padding: var(--s4); }
   .dock { padding: 0 var(--s3) var(--s3); }

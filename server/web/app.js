@@ -37,6 +37,7 @@
     up: '<svg class="ico" viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>',
     back: '<svg class="ico" viewBox="0 0 16 16"><path d="M10 3L5 8l5 5"/></svg>',
     stop: '<svg viewBox="0 0 10 10"><rect width="10" height="10" rx="2"/></svg>',
+    check: '<svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></svg>',
   };
   // 에이전트 id → 마크. opencode-local 처럼 '-' 뒤가 붙은 id 는 앞부분의 마크. 단색(codex·cursor·copilot)은 마스크로 그려 글자색을 따른다.
   const MARK_IMG = { claude: "agent-claude.svg", agy: "agent-agy.png", amp: "agent-amp.svg", gemini: "agent-gemini.svg", opencode: "agent-opencode.svg", qwen: "agent-qwen.svg" };
@@ -186,8 +187,14 @@
 
     html += `<div class="m-head"><button class="back" data-act="back" aria-label="목록">${I.back}</button>${mark(t.agent || t.agent_kind)}
       <div class="m-title"><h1>${esc(t.title)}</h1><div class="m-sub"><span class="st-${st.cls}">${st.label}</span><span class="sep">·</span>${esc(agentName(t.agent || t.agent_kind))}<span class="sep">·</span>${t.cwd_rel == null ? "기타" : esc(folderLabel(t.cwd_rel))}${t.branch ? `<span class="sep">·</span>${esc(t.branch)}` : ""}</div></div></div>`;
-    const sp = A.statusParts(tr.status);
-    const stLine = sp.length ? `<span class="ctx-st">${sp.map(esc).join('<span class="sep">·</span>')}</span>` : "";
+    // 상태 줄: 고를 수 있는 모델·노력·권한(ACP 세션의 status.choices)은 누르면 위로 메뉴가 열리는 칩, 나머지는 글자
+    const sp = A.statusItems(tr.status);
+    const menu = S.menu && S.menu.id === t.id ? sp.find((i) => i.kind === S.menu.kind) : null;
+    if (S.menu && S.menu.id === t.id && !menu) S.menu = null;
+    const chip = (i) => `<button class="chip-st" data-act="chip" data-kind="${i.kind}" aria-haspopup="menu" aria-expanded="${menu === i}"${S.cfgBusy ? " disabled" : ""}>${esc(i.text)}</button>`;
+    const stLine = sp.length ? `<span class="ctx-st">${sp.map((i) => (i.kind ? chip(i) : esc(i.text))).join('<span class="sep">·</span>')}</span>` : "";
+    const menuHtml = menu ? `<div class="cmenu" id="cmenu" role="menu" aria-label="${CHOICE_NAME[menu.kind]}">${menu.items.map((o) =>
+      `<button role="menuitemradio" aria-checked="${o.checked}" data-act="cfg" data-kind="${menu.kind}" data-v="${esc(o.value)}"${o.danger ? ' class="danger"' : ""}>${I.check}<span>${esc(o.label)}</span></button>`).join("")}</div>` : "";
     const over = cp > 100 ? " over" : "";
     // 맥락·모델·권한 모드는 입력창 바로 아래 줄(Enter 안내는 그 줄 오른쪽)
     const ctxHtml = c ? `<div class="ctx"><span class="ctx-use${over}">맥락 <b>${fmtK(c.used)} / ${fmtK(c.size)}</b></span><div class="bar ${level(cp)}" role="meter" aria-valuenow="${cp}" aria-valuemin="0" aria-valuemax="100" aria-label="맥락 사용량"><i data-w="${Math.min(cp, 100)}"></i></div><span class="ctx-pct${over}">${cp}%</span>${stLine}</div>` : (stLine ? `<div class="ctx">${stLine}</div>` : "");
@@ -218,8 +225,11 @@
     html += `<div class="composer"><textarea id="msg" rows="1" placeholder="답장" aria-label="답장" autocomplete="off" autocorrect="off" spellcheck="false" writingsuggestions="false" data-gramm="false"></textarea>
       ${canStop ? `<button class="stop" data-act="stop" aria-label="멈춤">${I.stop}멈춤</button>` : ""}
       <button class="send" data-act="send" aria-label="보내기" disabled>${I.up}</button></div>
-      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : ""}<div class="foot">${ctxHtml}${S.notice ? "" : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div></div></div>`;
+      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : ""}<div class="foot">${ctxHtml}${S.notice ? "" : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div>${menuHtml}</div></div>`;
+    const fa = document.activeElement, mfv = fa && fa.closest && fa.closest("#cmenu") ? fa.dataset.v : null;
     const changed = swap(el, html, keepForm);
+    placeMenu();
+    if (changed && mfv != null) { const f = Array.from(document.querySelectorAll("#cmenu [data-v]")).find((x) => x.dataset.v === mfv); if (f) f.focus(); }  // 2~3초 다시 그리기에도 메뉴 포커스 유지
     hydrateImages(t.id);
     const ta = $("#msg");
     if (ta) {
@@ -229,6 +239,34 @@
       if (sb) sb.disabled = !ta.value.trim() || !canSend || !!S.busy;
     }
   }
+
+  // 설정 메뉴는 누른 칩 바로 위에 띄운다(칩 줄은 넘치면 잘리니 메뉴는 그 밖에 둔다)
+  const CHOICE_NAME = { model: "모델", effort: "노력", mode: "권한 모드" };
+  function placeMenu() {
+    const m = document.getElementById("cmenu");
+    if (!m || !S.menu) return;
+    const c = document.querySelector(`.chip-st[data-kind="${S.menu.kind}"]`);
+    if (!c) return;
+    const r = c.getBoundingClientRect(), host = m.offsetParent ? m.offsetParent.getBoundingClientRect() : { left: 0, bottom: window.innerHeight };
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - m.offsetWidth - 8));
+    m.style.left = (left - host.left) + "px";
+    m.style.bottom = (host.bottom - r.top + 4) + "px";
+  }
+  function closeMenu(focusChip) {
+    if (!S.menu) return;
+    const kind = S.menu.kind;
+    S.menu = null; renderMain();
+    if (focusChip) { const c = document.querySelector(`.chip-st[data-kind="${kind}"]`); if (c) c.focus(); }
+  }
+  function menuFocus(dir) {
+    const items = Array.from(document.querySelectorAll("#cmenu [role=menuitemradio]"));
+    if (!items.length) return;
+    let i = items.indexOf(document.activeElement);
+    if (dir === 0) i = Math.max(0, items.findIndex((b) => b.getAttribute("aria-checked") === "true"));
+    else i = (i + dir + items.length) % items.length;
+    items[i].focus();
+  }
+  window.addEventListener("resize", placeMenu);
 
   // 사진: Bearer fetch → blob URL. 세션·ref별로 한 번만 받고 다시 그려도 재사용한다.
   const imgCache = new Map();
@@ -469,6 +507,17 @@
       catch (e) { if (e.unauthorized) return; S.notice = A.errorText(e); setTimeout(() => { S.notice = null; renderMain(); }, 4000); renderMain(); }
       return;
     }
+    if (name === "cfg" && sel) {
+      const id = sel.id, kind = b.dataset.kind, value = b.dataset.v;
+      S.menu = null; S.cfgBusy = true; S.notice = null; renderMain();
+      try {
+        const r = await client.setConfig(id, kind, value);
+        if (S.transcripts[id] && r.status) S.transcripts[id].status = r.status;
+      } catch (e) { if (e.unauthorized) return; S.notice = A.errorText(e); setTimeout(() => { S.notice = null; renderMain(); }, 4000); }
+      S.cfgBusy = false; renderMain();
+      const c = document.querySelector(`.chip-st[data-kind="${kind}"]`); if (c) c.focus();
+      return;
+    }
     if (name === "older" && sel) { S.limits[sel.id] = Math.min(200, (S.limits[sel.id] || 50) + 50); return loadDetail(true); }
     if (name === "start") {
       const prompt = ($("#pp").value || "").trim();
@@ -510,11 +559,19 @@
     const zm = document.getElementById("zoom");
     if (zm && e.target.tagName !== "IMG") { closeZoom(); return; }
     const b = e.target.closest("[data-act]");
+    if (S && S.menu && !e.target.closest("#cmenu") && !(b && b.dataset.act === "chip")) closeMenu(false);  // 바깥을 누르면 닫는다
     if (!b || !S || b.disabled) return;
     const act0 = b.dataset.act;
+    if (act0 === "chip") {
+      const open = S.menu && S.menu.id === S.selected && S.menu.kind === b.dataset.kind;
+      S.menu = open ? null : { id: S.selected, kind: b.dataset.kind };
+      renderMain();
+      if (!open) menuFocus(0);
+      return;
+    }
     if (act0 === "zoom") { const im = b.querySelector("img"); if (im && im.src.startsWith("blob:")) openZoom(im.src); return; }
     if (act0 === "select") {
-      S.selected = b.dataset.id; S.creating = false; S.view = "chat"; S.notice = null; S.cardError = null;
+      S.selected = b.dataset.id; S.creating = false; S.view = "chat"; S.notice = null; S.cardError = null; S.menu = null;
       const t = selected(); if (t && t.state === "done") S.seen[t.id] = t.status_ms;
       render(); loadDetail(true); return;
     }
@@ -549,6 +606,13 @@
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && document.getElementById("zoom")) { e.preventDefault(); closeZoom(); return; }
+    if (S && S.menu) {
+      if (e.key === "Escape") { e.preventDefault(); closeMenu(true); return; }
+      if (e.target.closest && e.target.closest("#cmenu")) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); menuFocus(e.key === "ArrowDown" ? 1 : -1); return; }
+        if (e.key === "Tab") { closeMenu(true); e.preventDefault(); return; }
+      }
+    }
     if (e.target.id === "msg" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const s = $(".send"); if (!s.disabled) s.click(); }
     if (e.target.id === "tk" && e.key === "Enter") { e.preventDefault(); const s = $('[data-act="token"]'); if (s && !s.disabled) s.click(); }
     if (e.target.id === "ft" && e.key === "Enter" && !e.isComposing) { e.preventDefault(); act("freetext"); }
@@ -560,7 +624,7 @@
     auth: client.hasToken() ? "ok" : "token", authError: null, conn: "loading", view: "list", creating: false,
     usage: [], sessions: [], selected: null, transcripts: {}, prompts: {}, picks: {}, drafts: {}, seen: {}, limits: {},
     catalog: null, roles: null, draftRole: null, recent: [], dirs: [], draftAgent: "claude", draftPath: "", draftPrompt: "", collapsed: {},
-    machine: "", busy: false, notice: null, cardError: null, newError: null, folderError: null, pendingSelect: false, baselined: false, _newSeq: 0,
+    machine: "", busy: false, notice: null, menu: null, cfgBusy: false, cardError: null, newError: null, folderError: null, pendingSelect: false, baselined: false, _newSeq: 0,
   };
   S.view = window.innerWidth > 760 ? "chat" : "list";
   render();

@@ -32,6 +32,8 @@
     unsupported: "PC 터미널에서 직접 실행한 세션이라 승인·질문 답만 할 수 있습니다.",
     bad_path: "홈 폴더 안의 폴더만 쓸 수 있습니다.",
     hc_refused: "처리하지 못했습니다.",
+    bad_value: "고를 수 없는 값입니다.",
+    config_failed: "에이전트가 설정을 바꾸지 못했습니다.",
     network: "연결에 실패했습니다.",
   };
   function errorText(err) {
@@ -99,6 +101,8 @@
       answerPrompt: (id, promptId, answer) => call("POST", `/api/terminals/${q(id)}/prompt/answer`, Object.assign({ prompt_id: promptId }, answer)),
       send: (id, text) => call("POST", `/api/terminals/${q(id)}/send`, { text }),
       cancel: (id) => call("POST", `/api/terminals/${q(id)}/cancel`),
+      /** ACP 세션의 모델·노력·권한 모드 바꾸기. kind: model|effort|mode, value: status.choices의 원래 값. → {ok, status} */
+      setConfig: (id, kind, value) => call("POST", `/api/terminals/${q(id)}/config`, { kind, value }),
       catalog: () => call("GET", "/api/agents/catalog"),
       folders: (path) => call("GET", "/api/folders?path=" + q(path || "")),
       createAgent: (agent, path, prompt, role) => call("POST", "/api/agents", role ? { agent, path, prompt, role } : { agent, path, prompt }),
@@ -171,19 +175,47 @@
   const EFFORTS = { minimal: "최소", low: "낮음", medium: "중간", high: "높음", xhigh: "최상", max: "최대" };
   const has = (o, k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(o, k);
   const isPct = (n) => typeof n === "number" && isFinite(n) && n >= 0 && n <= 100;
-  function statusParts(st) {
+  // 권한을 묻지 않는 모드(메뉴에서 색으로만 구분한다)
+  const BYPASS_VIEWS = { bypassPermissions: true, "agent-full-access": true };
+  /** status.choices 의 한 종류 → 메뉴 항목 [{value, label, checked, danger}]. 노력·권한은 한국어, 모르는 값은 에이전트 이름. */
+  function choiceItems(kind, c) {
+    if (!c || !Array.isArray(c.options)) return [];
+    return c.options.filter((o) => o && typeof o.value === "string").map((o) => {
+      const view = typeof o.view === "string" ? o.view : o.value;
+      const label = kind === "effort" && has(EFFORTS, o.value) ? EFFORTS[o.value]
+        : kind === "mode" && has(PERMISSION_MODES, view) ? PERMISSION_MODES[view] : (o.label || o.value);
+      return { value: o.value, label, checked: o.value === c.current, danger: kind === "mode" && has(BYPASS_VIEWS, view) };
+    });
+  }
+  /** 상태 줄 조각을 순서대로(모델·노력·캐시·권한). 고를 수 있는 종류(status.choices)는 {kind, text, items}, 나머지는 {text}. */
+  function statusItems(st) {
     if (!st || typeof st !== "object") return [];
+    const ch = st.choices && typeof st.choices === "object" ? st.choices : {};
+    const pick = (kind) => { const items = choiceItems(kind, ch[kind]); return items.length > 1 ? items : null; };
+    const cur = (items) => items.find((i) => i.checked) || null;
     const out = [];
-    if (typeof st.model_label === "string" && st.model_label) out.push(st.model_label);
-    if (has(EFFORTS, st.effort)) out.push("노력 " + EFFORTS[st.effort]);
+    const mi = pick("model");
+    const model = typeof st.model_label === "string" && st.model_label ? st.model_label : null;
+    // 고른 모델이 "default"가 아니면 그 이름을 바로(기록의 model_label은 다음 턴에야 바뀐다)
+    if (mi) { const c = cur(mi); out.push({ kind: "model", text: (c && c.value !== "default" ? c.label : model || (c ? c.label : "모델")), items: mi }); }
+    else if (model) out.push({ text: model });
+    const ei = pick("effort");
+    if (ei) { const c = cur(ei); out.push({ kind: "effort", text: "노력 " + (c ? c.label : "-"), items: ei }); }
+    else if (has(EFFORTS, st.effort)) out.push({ text: "노력 " + EFFORTS[st.effort] });
     const hit = isPct(st.cache_hit) ? Math.round(st.cache_hit) : null, avg = isPct(st.cache_hit_avg) ? Math.round(st.cache_hit_avg) : null;
-    if (hit != null) out.push(`캐시 ${hit}%` + (avg != null && avg !== hit ? ` (평균 ${avg}%)` : ""));
-    else if (avg != null) out.push(`캐시 평균 ${avg}%`);
-    if (has(PERMISSION_MODES, st.permission_mode)) out.push(PERMISSION_MODES[st.permission_mode]);
+    if (hit != null) out.push({ text: `캐시 ${hit}%` + (avg != null && avg !== hit ? ` (평균 ${avg}%)` : "") });
+    else if (avg != null) out.push({ text: `캐시 평균 ${avg}%` });
+    const pi = pick("mode");
+    if (pi) {
+      const c = cur(pi);
+      out.push({ kind: "mode", text: c ? c.label : has(PERMISSION_MODES, st.permission_mode) ? PERMISSION_MODES[st.permission_mode] : "권한", items: pi });
+    } else if (has(PERMISSION_MODES, st.permission_mode)) out.push({ text: PERMISSION_MODES[st.permission_mode] });
     return out;
   }
+  /** 글자 조각만(고를 수 있는 종류는 뺀다). */
+  function statusParts(st) { return statusItems(st).filter((i) => !i.kind).map((i) => i.text); }
 
-  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isUnseen, makePoller, TOKEN_KEY, statusParts, PERMISSION_MODES };
+  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isUnseen, makePoller, TOKEN_KEY, statusParts, statusItems, choiceItems, PERMISSION_MODES };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SheltieApi = api;
 })(typeof window !== "undefined" ? window : globalThis);
