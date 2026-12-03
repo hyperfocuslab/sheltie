@@ -24,7 +24,9 @@
     const p = rel.split("/");
     return p.slice(-2).join("/");
   }
-  const AGENT_NAME = { claude: "Claude Code", agy: "Antigravity", codex: "Codex" };
+  // catalog를 아직 못 받았을 때 쓰는 이름(서버 AGENT_CATALOG 이름과 같다)
+  const AGENT_NAME = { claude: "Claude Code", agy: "Antigravity", codex: "Codex", gemini: "Gemini CLI", grok: "Grok Build",
+    cursor: "Cursor Agent", opencode: "OpenCode", "opencode-local": "OpenCode · 로컬", copilot: "GitHub Copilot", amp: "Amp", qwen: "Qwen Code" };
 
   // ───────── 조각 ─────────
   const I = {

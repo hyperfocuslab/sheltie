@@ -113,6 +113,8 @@ class AgyContextTests(unittest.TestCase):
         c._on_update(self.upd(used="x", size=5))
         c._on_update("junk")
         self.assertEqual(c.usage, {"used": 16997, "size": 1048576})
+        c._on_update(self.upd(used=0, size=1048576))  # 멈춘 턴 끝의 0(opencode)은 앞 값을 지운다고 보지 않는다
+        self.assertEqual(c.usage, {"used": 16997, "size": 1048576})
 
     def test_agy_acp_context_per_session(self):
         acp = hr.AgyAcp(None)
