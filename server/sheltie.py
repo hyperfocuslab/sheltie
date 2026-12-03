@@ -7210,6 +7210,46 @@ def headless_claude(env):
     """`claude -p`·Agent SDK 실행(CLAUDE_CODE_ENTRYPOINT=sdk-cli/sdk-ts/sdk-py): 사람이 보는 세션이 아니다.
     스크립트가 돌릴 때마다 종료 알림이 쌓이고 권한 요청을 붙잡으면 스크립트가 멈추니 훅을 넘긴다."""
     return str(env.get("CLAUDE_CODE_ENTRYPOINT") or "").startswith("sdk-")
+
+
+# agy(1.5.23 실측): `agy -p`(--print·--prompt)와 대화형(-i)은 훅 본문·환경변수·대화 DB가 모두 같다(cwd 값만 다르고
+# 그것도 대화형이 항상 비는 건 아니다). 다른 점은 훅의 부모 프로세스(agy) 실행 줄뿐이다: `agy -p say ok` / `agy -i say ok`.
+AGY_VALUE_FLAGS = frozenset((
+    "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--mode", "--model", "--project",
+    "--settings", "--input-format", "--output-format", "--json-schema", "--log-file", "--print-timeout", "--log-level"))
+
+
+def agy_print_mode(cmdline):
+    """agy 실행 줄이 비대화형 한 번 실행(-p·--print·--prompt)인가. 첫 위치 인자(acp 같은 하위 명령)나 -i를 만나면 아니다.
+    프롬프트 글에 든 "-p"는 보지 않는다(-i 값은 읽지 않고 멈춘다)."""
+    toks = str(cmdline or "").split()
+    if not toks or os.path.basename(toks[0]).lower() not in ("agy", "agy.exe"):
+        return False
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-p", "--print", "--prompt") or t.startswith(("-p=", "--print=", "--prompt=")):
+            return True
+        if t in ("-i", "--prompt-interactive") or t.startswith(("-i=", "--prompt-interactive=")):
+            return False
+        if not t.startswith("-"):
+            return False
+        i += 2 if t in AGY_VALUE_FLAGS else 1
+    return False
+
+
+def agy_headless_parent(ppid=None, runner=None):
+    """이 훅을 부른 agy가 `agy -p` 한 번 실행인가(맥·리눅스 ps). 못 읽거나 Windows면 False(세션을 숨기지 않는다)."""
+    if IS_WINDOWS:
+        return False
+    runner = runner or subprocess.run
+    ppid = os.getppid() if ppid is None else ppid
+    try:
+        ps = next((p for p in ("/bin/ps", "/usr/bin/ps") if os.path.exists(p)), "ps")
+        r = runner([ps, "-o", "command=", "-p", str(ppid)], capture_output=True, text=True, timeout=3, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return agy_print_mode((r.stdout or "").strip())
 FOREIGN_HOOK_KEYS = ("workspaceRoot", "hookEventName", "cursor_version")
 # app 값은 hc status가 그 에이전트에 쓰는 이름(Qwen "qwen-code")이나 에이전트 이름 그대로
 HOOK_APPS = {"claude": "claude-code", "codex": "codex", "qwen": "qwen-code", "opencode": "opencode", "agy": "agy"}
@@ -7835,6 +7875,8 @@ class DesktopTitles:
         self._files = {}  # path → ((mtime_ns, size), [ids], title, local id)
         self._by_id = {}
         self._by_local = {}  # "local_…"(앱 답의 세션 링크) → [CLI id], 최근 것 먼저
+        self._sessions = []  # 보관 안 된 앱 세션(sessions()가 준다)
+        self.gen = 0  # 폴더를 다시 훑을 때마다 올라간다(HookBackend가 합칠 때 바뀐 게 있는지 본다)
         self._at = None
 
     def _scan(self):
@@ -7882,19 +7924,33 @@ class DesktopTitles:
                 local = meta.get("sessionId")
                 if not (isinstance(local, str) and local.startswith("local_")):
                     local = n[:-len(".json")]
-                files[p] = (key, ids, title, local)
+                last = meta.get("lastActivityAt")
+                last = last if isinstance(last, (int, float)) and not isinstance(last, bool) and last > 0 else 0
+                cwd = meta.get("cwd")
+                prior = meta.get("priorCliSessionIds")
+                info = None if meta.get("isArchived") is True or not ids else {
+                    "ids": ids, "title": title, "last": int(last),
+                    "cwd": cwd if isinstance(cwd, str) and cwd else None,
+                    "starred": meta.get("isStarred") is True,
+                    "prior": [v for v in prior if isinstance(v, str) and v] if isinstance(prior, list) else []}
+                files[p] = (key, ids, title, local, info)
         by_id = {}
         by_local = {}
+        active = []
         # 같은 CLI id가 여러 파일에 있으면(포크 등) 최근에 바뀐 파일의 제목
-        for p, (key, ids, title, local) in sorted(files.items(), key=lambda kv: kv[1][0][0]):
+        for p, (key, ids, title, local, info) in sorted(files.items(), key=lambda kv: kv[1][0][0]):
             if title:
                 for i in ids:
                     by_id[i] = title
             if ids:
                 by_local[local] = ids
+            if info is not None:
+                active.append(info)
         self._files = files
         self._by_id = by_id
         self._by_local = by_local
+        self._sessions = active
+        self.gen += 1
 
     def _refresh(self):
         """잠금 안에서 부른다. ttl이 지났으면 다시 훑는다."""
@@ -7912,6 +7968,13 @@ class DesktopTitles:
         with self.lock:
             self._refresh()
             return self._by_id.get(session_id)
+
+    def sessions(self):
+        """앱 사이드바에 있는(isArchived가 아닌) 세션 [{ids, title, last(ms), cwd, starred, prior}]과 폴더를 훑은 횟수 gen.
+        앱 폴더가 없으면 빈 목록."""
+        with self.lock:
+            self._refresh()
+            return list(self._sessions), self.gen
 
     def cli_ids(self, local_id, fresh=False):
         """데스크톱 세션 id("local_…") → CLI 세션 id 목록(lastAssistantCliSessionId 먼저). 모르면 [].
@@ -8211,9 +8274,11 @@ def _hook_initial_status_ms(agent, tp, body, now):
 class HookBackend:
     """훅 세션 저장소. Hc와 같은 ls/get 모양을 준다(read·keys·send는 MultiBackend가 거절한다)."""
 
-    def __init__(self, wall=time.time, titles=None, agy_titles=None):
+    def __init__(self, wall=time.time, titles=None, agy_titles=None, home=None):
         self.wall = wall
+        self.home = home or os.path.expanduser("~")
         self.titles = titles  # DesktopTitles 또는 None(제목 없이 폴더 이름)
+        self._desk_gen = None  # 마지막으로 합친 앱 폴더 훑기 번호
         self.agy_titles = agy_titles  # AgyTitles 또는 None
         self.acp_titles = None  # tid → ACP로 연 세션의 첫 글 제목(AcpManager.title) 또는 None
         self.lock = threading.Lock()
@@ -8224,9 +8289,91 @@ class HookBackend:
     def _agy_sidebar(self):
         return self.agy_titles.sidebar() if self.agy_titles is not None else ({}, frozenset())
 
+    def _sync_desktop(self):
+        """데스크톱 앱 사이드바(보관 안 된 local_*.json)를 훅 세션에 합친다. 읽기만 한다.
+        - 이미 있는 세션(훅으로 왔든 ACP로 되살렸든)은 그대로 두고 앱 정보(고정·마지막 활동)만 붙인다. 훅 상태가 우선.
+        - 없는 세션은 대기(idle) 세션으로 만든다(synth). 서버를 다시 띄워도 앱에 있으면 보인다.
+        - 앱 정보가 붙은 세션은 prune(HOOK_STALE_SEC)에서 빠진다. 앱에서 보관하면 정보가 떨어지고, 훅을 한 번도 못 받은
+          synth 세션은 목록에서 사라진다."""
+        titles = self.titles
+        if titles is None or not hasattr(titles, "sessions"):
+            return
+        try:
+            entries, gen = titles.sessions()
+        except Exception:  # 앱 파일 모양이 바뀌어도 훅 세션은 계속 나와야 한다
+            log.warning("데스크톱 세션 합치기 실패", exc_info=True)
+            return
+        active = {}
+        for e in entries:
+            for i in e["ids"] + e.get("prior", []):
+                t = hook_session_tid(i)
+                if t:
+                    active.setdefault(t, e)
+        changed = gen != self._desk_gen
+        missing = []
+        retry = []
+        with self.lock:
+            for tid, ses in list(self.sessions.items()):
+                e = active.get(tid)
+                if e is not None:
+                    ses["desk"] = {"last": e["last"], "starred": e["starred"]}
+                    if ses.get("synth"):
+                        ses["status_ms"] = e["last"] or ses["status_ms"]
+                        if changed and not ses["transcript"]:
+                            retry.append((tid, ses["session_id"]))
+                elif ses.pop("desk", None) is not None and ses.get("synth") and not ses["holds"]:
+                    self._end_waiter(self.sessions.pop(tid), "session_end")
+            for e in entries:
+                have = [t for t in (hook_session_tid(i) for i in e["ids"] + e.get("prior", []))
+                        if t and t in self.sessions]
+                if not have:
+                    missing.append(e)
+                elif any(not self.sessions[t].get("synth") for t in have):
+                    # 훅이 다른 CLI id로 왔다: 먼저 합쳐 둔 세션은 같은 대화이니 뺀다
+                    for t in have:
+                        if self.sessions[t].get("synth") and not self.sessions[t]["holds"]:
+                            self._end_waiter(self.sessions.pop(t), "session_end")
+        found = {}
+        for e in missing:  # 기록 파일 찾기(파일 읽기)는 잠금 밖에서
+            pick = None
+            for i in e["ids"]:
+                tp = acp_find_transcript("claude", i, self.home)
+                if tp:
+                    pick = (i, tp)
+                    break
+            found[id(e)] = pick or (e["ids"][0], None)
+        got = {}
+        for tid, sid in retry:
+            tp = acp_find_transcript("claude", sid, self.home)
+            if tp:
+                got[tid] = tp
+        now = self.wall()
+        with self.lock:
+            for tid, tp in got.items():
+                ses = self.sessions.get(tid)
+                if ses is not None and not ses["transcript"]:
+                    ses["transcript"] = tp
+            for e in missing:
+                sid, tp = found[id(e)]
+                tid = hook_session_tid(sid)
+                if not tid or tid in self.sessions:
+                    continue
+                cwd = e["cwd"]
+                last = e["last"]
+                self.sessions[tid] = {
+                    "tid": tid, "session_id": sid, "agent": "claude", "cwd": cwd,
+                    "name": (os.path.basename(cwd.rstrip("/\\")) or cwd) if cwd else None,
+                    "transcript": tp, "base": {"state": "idle", "app": HOOK_APPS["claude"]},
+                    "status_ms": last or int(now * 1000), "turn": 0, "holds": [],
+                    "seen": last / 1000.0 if last else now,
+                    "waiter": None, "inbox": [], "wake_ready": False,
+                    "synth": True, "desk": {"last": last, "starred": e["starred"]}}
+        self._desk_gen = gen
+
     def has(self, tid):
         if not isinstance(tid, str):
             return False
+        self._sync_desktop()
         sb, hidden = self._agy_sidebar()
         with self.lock:
             s = self.sessions.get(tid)
@@ -8246,8 +8393,8 @@ class HookBackend:
                 tp = agy_transcript_path(body.get("session_id"), home)
         with self.lock:
             s = self.sessions.get(tid)
-            new = s is None
-            if new:
+            new = s is None or bool(s.pop("synth", None))  # 앱 목록에서 합친 세션이 처음 훅을 받으면 새 세션처럼 기준선을 잡는다
+            if s is None:
                 init_ms = _hook_initial_status_ms(agent, tp, body, now)
                 s = self.sessions[tid] = {
                     "tid": tid, "session_id": body.get("session_id"), "agent": agent, "cwd": cwd,
@@ -8673,12 +8820,14 @@ class HookBackend:
     def prune(self, max_idle=HOOK_STALE_SEC):
         cut = self.wall() - max_idle
         with self.lock:
-            old = [t for t, s in self.sessions.items() if s["seen"] < cut and not s["holds"]]
+            # 앱 사이드바에 있는 세션(desk)은 시간으로 빼지 않는다: 앱에서 보관하면 _sync_desktop이 뺀다
+            old = [t for t, s in self.sessions.items() if s["seen"] < cut and not s["holds"] and not s.get("desk")]
             for t in old:
                 self._end_waiter(self.sessions.pop(t), "session_end")
         return old
 
     def transcript(self, tid):
+        self._sync_desktop()
         sb, hidden = self._agy_sidebar()
         with self.lock:
             s = self.sessions.get(tid)
@@ -8718,6 +8867,7 @@ class HookBackend:
         return folder
 
     def ls(self):
+        self._sync_desktop()
         sb, hidden = self._agy_sidebar()
         seen = set()
         with self.lock:
@@ -8730,11 +8880,17 @@ class HookBackend:
                 sb_entry = sb.get(tid)
                 cwd = s["cwd"] or (sb_entry["cwd"] if sb_entry else None)
                 name = s["name"] or (sb_entry["name"] if sb_entry else None)
-                rows.append(({"address": tid, "name": name, "cwd": cwd, "agent": s["agent"], "state": "live",
-                              "turn": s["turn"]}, s["session_id"]))
-        for r, sid in rows:
+                row = {"address": tid, "name": name, "cwd": cwd, "agent": s["agent"], "state": "live",
+                       "turn": s["turn"]}
+                desk = s.get("desk")
+                if desk and desk["starred"]:
+                    row["pinned"] = True  # 앱 사이드바에서 고정한 세션(옛 앱은 모르는 필드를 무시한다)
+                rows.append((row, s["session_id"], max(s["status_ms"], desk["last"] if desk else 0)))
+        # 앱 사이드바처럼: 고정 먼저, 그다음 최근 활동 순(같으면 들어온 순서)
+        rows.sort(key=lambda x: (not x[0].get("pinned"), -x[2]))
+        for r, sid, _ in rows:
             r["name"] = self._name(r["agent"], sid, r["name"], r["address"])
-        out = [r for r, _ in rows]
+        out = [r for r, _, _ in rows]
         for tid, e in sb.items():
             if tid not in seen:
                 out.append({"address": tid, "name": e["name"], "cwd": e["cwd"], "agent": "agy", "state": "live",
@@ -8742,6 +8898,7 @@ class HookBackend:
         return out
 
     def get(self, tid):
+        self._sync_desktop()
         sb, hidden = self._agy_sidebar()
         with self.lock:
             s = self.sessions.get(tid)
@@ -10101,7 +10258,7 @@ class App:
     def __init__(self, cfg, hc, devices, pusher, runner=None, clock=time.monotonic, push_log=None):
         self.cfg = cfg
         if not isinstance(hc, MultiBackend):
-            hc = MultiBackend(hc, HookBackend())
+            hc = MultiBackend(hc, HookBackend(home=os.path.expanduser(cfg.get("home") or "~")))
         self.hc = hc  # hc 터미널과 훅 세션을 id로 나눠 준다
         self.hooks = hc.hooks
         self.hook_hold_sec = HOOK_HOLD_SEC
@@ -11075,6 +11232,8 @@ class App:
                     "state": t.get("state"), "status": None, "status_ms": None, "title": None,
                     "claude": agent_kind(t) is not None, "agent_kind": agent_kind(t), "preview": None,
                     "blocked_since": None}
+            if t.get("pinned") is True:
+                item["pinned"] = True  # 데스크톱 앱 사이드바에서 고정한 세션
             try:
                 info = self.hc.get(tid)
             except HcError:
@@ -14147,7 +14306,7 @@ def build_app(cfg):
     else:
         pusher = ApnsPusher(cfg, devices, push_log=push_log)
     home = cfg.get("home") or os.path.expanduser("~")
-    hooks = HookBackend(titles=DesktopTitles(desktop_sessions_dirs()),
+    hooks = HookBackend(home=home, titles=DesktopTitles(desktop_sessions_dirs()),
                         agy_titles=AgyTitles(agy_summary_dbs(home),
                                              agy_dir=os.path.join(home, ".gemini", "antigravity")))
     return App(cfg, MultiBackend(Hc(cfg["hc_path"]), hooks), devices, pusher, push_log=push_log)
@@ -14331,6 +14490,8 @@ def cmd_hook(args, stdin=None, stdout=None, env=None, timeout=HOOK_CLIENT_TIMEOU
         agent = args[0] if args else None
         if agent not in HOOK_AGENTS:
             return 0
+        if agent == "agy" and agy_headless_parent():
+            return 0  # `agy -p` 한 번 실행: 사람이 보는 세션이 아니다(headless_claude와 같은 이유)
         raw = (stdin if stdin is not None else sys.stdin.buffer).read(HOOK_MAX_BODY + 1)
         if not raw or len(raw) > HOOK_MAX_BODY:
             return 0

@@ -157,7 +157,7 @@ class DesktopSessionLinkTest(unittest.TestCase):
         self.assertEqual(self.app.api_desktop_session("local_new")["terminal"], tid)
 
     def test_not_in_list_or_unknown(self):
-        self.write("local_old", sessionId="local_old", cliSessionId=CLI, title="보관한 세션")
+        self.write("local_old", sessionId="local_old", cliSessionId=CLI, title="보관한 세션", isArchived=True)
         self.assertEqual(self.app.api_desktop_session("local_old"), {"terminal": None})
         self.assertEqual(self.app.api_desktop_session("local_nobody"), {"terminal": None})
 
