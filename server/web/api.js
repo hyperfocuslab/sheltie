@@ -172,7 +172,7 @@
     "on-request": "상황별 묻기", untrusted: "안전만 자동", "on-failure": "실패 때 묻기", never: "격리 자동",
     "read-only": "읽기 전용", agent: "제한 자동", "agent-full-access": "권한 무시",
   };
-  const EFFORTS = { minimal: "최소", low: "낮음", medium: "중간", high: "높음", xhigh: "최상", max: "최대" };
+  const EFFORTS = { default: "기본", minimal: "최소", low: "낮음", medium: "중간", high: "높음", xhigh: "최상", max: "최대" };
   const has = (o, k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(o, k);
   const isPct = (n) => typeof n === "number" && isFinite(n) && n >= 0 && n <= 100;
   // 권한을 묻지 않는 모드(메뉴에서 색으로만 구분한다)
