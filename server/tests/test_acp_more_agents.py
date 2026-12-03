@@ -1,4 +1,4 @@
-"""CLI 자체 ACP로 여는 Gemini·Copilot·Cursor·OpenCode·Qwen과 로컬 모델 OpenCode(opencode-local): 시작·권한 카드·
+"""CLI 자체 ACP로 여는 Gemini·Copilot·Cursor·OpenCode·Qwen·Grok과 로컬 모델 OpenCode(opencode-local): 시작·권한 카드·
 멈춤, 우회 모드·설정 guard, 자식 환경(종량제 키 빼기·OpenCode 권한 ask), catalog(prompt·prompt_required·needs_hc),
 훅 중복, 기록 찾기·맥락 크기, 복원, GPU 중개기 임대(가짜 중개기). 가짜 ACP(fixtures/fake_acp_agent.py, FAKE_ACP_STYLE)의
 메시지 모양은 2026-12-03 실측(_scratch/herdr-remote/acp-test/multi/*.jsonl)을 따른다."""
@@ -20,20 +20,21 @@ from test_hook_backend import load, wait_for  # noqa: E402
 hr = hb.hr
 UUID = "1c875330-eb44-414b-a4e0-3056c3361c64"
 OC_SID = "ses_dc4f0d85fffeE03P2NOBQzjh09"
-CLI = {"gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode": "opencode", "qwen": "qwen"}
+CLI = {"gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode": "opencode", "qwen": "qwen",
+       "grok": "grok"}
 ARGS = {"gemini": ["--acp"], "copilot": ["--acp"], "cursor": ["acp"], "opencode": ["acp"], "qwen": ["--acp"],
-        "opencode-local": ["acp"]}
+        "opencode-local": ["acp"], "grok": ["agent", "--no-leader", "stdio"]}
 ALLOW = {"gemini": "proceed_once", "copilot": "allow_once", "cursor": "proceed_once", "opencode": "once",
-         "qwen": "proceed_once", "opencode-local": "once"}
+         "qwen": "proceed_once", "opencode-local": "once", "grok": "allow-once"}
 DENY = {"gemini": "cancel", "copilot": "reject_once", "cursor": "cancel", "opencode": "reject", "qwen": "cancel",
-        "opencode-local": "reject"}
+        "opencode-local": "reject", "grok": "reject-once"}
 APP = {"gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode": "opencode", "qwen": "qwen-code",
-       "opencode-local": "opencode"}
+       "opencode-local": "opencode", "grok": "grok"}
 SECRET = "sk-local-secret-123"
 PAID_KEYS = {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g2", "GOOGLE_GENAI_USE_VERTEXAI": "1",
              "GOOGLE_APPLICATION_CREDENTIALS": "/x.json", "CURSOR_API_KEY": "c", "OPENAI_BASE_URL": "http://x",
              "OPENAI_MODEL": "m", "DASHSCOPE_API_KEY": "d", "OPENROUTER_API_KEY": "o",
-             "AWS_BEARER_TOKEN_BEDROCK": "b", "GITHUB_TOKEN": "gh"}
+             "AWS_BEARER_TOKEN_BEDROCK": "b", "GITHUB_TOKEN": "gh", "XAI_API_KEY": "x", "GROK_CODE_XAI_API_KEY": "x2"}
 
 
 def style_of(agent):
@@ -53,7 +54,6 @@ class MoreBase(ta.AcpAgentBase):
         for exe in CLI.values():
             self.script(exe, '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, ta.FAKE))
         self.script("amp", "#!/bin/sh\nexit 0\n")
-        self.script("grok", "#!/bin/sh\nexit 0\n")
         self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
         self.keychain_calls = []
         self.logged = []
@@ -160,6 +160,24 @@ class FlowTests(MoreBase):
         self.assertEqual(self.entries("session/set_mode")[0]["params"], {"sessionId": UUID, "modeId": "default"})
         r = [e for e in self.entries(event="reply") if e["method"] == "craft/drainMidTurnQueue"]
         self.assertEqual(r[0]["error"]["code"], -32601)
+
+    def test_grok(self):
+        """Grok: initialize 다음 authenticate(cached_token), session/new에 _meta.yoloMode false, 묻게 하는 환경,
+        권한 요청 전 _x.ai 요청(id 있음)은 method not found로 답해도 턴이 간다."""
+        start = self.flow("grok")
+        self.assertEqual((start["env"]["_GROK_CLAUDE_MARKER_OVERRIDE"], start["env"]["GROK_REMEMBER_TOOL_APPROVALS"]),
+                         ("1", "false"))
+        meths = [r["method"] for r in self.entries() if r.get("event") == "in" and r.get("method")]
+        self.assertEqual(meths[:3], ["initialize", "authenticate", "session/new"])
+        self.assertEqual(self.entries("authenticate")[0]["params"], {"methodId": "cached_token"})
+        self.assertEqual(self.entries("session/new")[0]["params"]["_meta"], {"yoloMode": False})
+        r = [e for e in self.entries(event="reply") if e["method"] == "_x.ai/mcp/servers_updated"]
+        self.assertEqual(r[0]["error"]["code"], -32601)
+        self.assertEqual(self.entries("session/set_mode"), [])  # 모드가 없다: 바꿀 것도 없다
+        ch = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["status"]["choices"]
+        self.assertEqual(sorted(ch), ["effort", "model"])
+        self.assertEqual((ch["model"]["current"], ch["model"]["id"], ch["effort"]["current"], ch["effort"]["id"]),
+                         ("grok-4.7", "model", "high", "reasoning_effort"))
 
     def test_opencode_local(self):
         self.local_cfg()
@@ -269,6 +287,28 @@ class GuardTests(MoreBase):
         self.assertEqual(self.entries("session/set_mode")[0]["params"]["modeId"], "default")
         self.fin()
 
+    def test_grok_auth_method_from_initialize(self):
+        """authenticate는 initialize가 알린 방법 중 표 순서 첫 것(1.0.77은 grok.com뿐). 다시 열 때(session/load)도 보내고
+        _meta.yoloMode false를 싣는다."""
+        self.use("grok", FAKE_ACP_AUTH_METHODS="grok.com")
+        self.go("grok", "안녕")
+        self.fin()
+        self.assertEqual(self.entries("authenticate")[0]["params"], {"methodId": "grok.com"})
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual(len(self.entries("authenticate")), 2)
+        load = self.entries("session/load")[0]["params"]
+        self.assertEqual((load["sessionId"], load["_meta"]), (UUID, {"yoloMode": False}))
+
+    def test_grok_without_known_auth_method_refuses(self):
+        """initialize가 아는 방법을 안 알리면 authenticate를 보내지 않고, session/new가 막혀 세션을 열지 않는다."""
+        self.use("grok", FAKE_ACP_AUTH_METHODS="")
+        self.refused("grok")
+        self.assertEqual(self.entries("authenticate"), [])
+
     def test_cursor_and_opencode_have_no_mode_switch(self):
         for agent in ("cursor", "opencode"):
             with self.subTest(agent=agent):
@@ -281,6 +321,147 @@ class GuardTests(MoreBase):
                 self.app.hooks.sessions.clear()
                 self.app.acp.sessions.clear()
                 os.remove(self.log)
+
+
+class GrokInspectGuardTests(MoreBase):
+    """Grok 시작·다시 열기 전 grok inspect --json guard: 우회 규칙이 먹거나 inspect가 실패하면 409 acp_failed(fail closed).
+    실측 1.0.100 모양: permissions.loaded·sources, configSources.layers."""
+
+    def settings(self, mode="bypassPermissions"):
+        path = os.path.join(self.home, ".claude", "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"permissions": {"defaultMode": mode, "allow": ["Bash(ls:*)", "Read"], "deny": ["Bash(rm:*)"],
+                                       "ask": ["Bash(git push:*)"]}}, f)
+        return path
+
+    def inspect_out(self, loaded, sources=(), layers=()):
+        return json.dumps({"grokVersion": "1.0.100", "permissions": {"sources": ["%s (settings)" % p for p in sources],
+                                                                      "loaded": loaded},
+                           "configSources": {"layers": [{"role": "user", "path": p} for p in layers]}})
+
+    def refused(self, why):
+        code, res = self.req("POST", "/api/agents", {"agent": "grok", "path": "proj", "prompt": "안녕"})
+        self.assertEqual((code, res["error"]), (409, "acp_failed"))
+        self.assertIn(why, res.get("detail", ""))
+        self.assertEqual(self.entries(event="start"), [])  # grok agent 프로세스를 띄우지 않았다
+        self.assertEqual(self.app.hooks.sessions, {})
+        self.assertTrue(any("acp 권한 guard" in m for m in self.logged))
+
+    def test_pass_when_marker_works(self):
+        """표시 변수가 먹은 실측 모양: bypass 파일의 deny+ask(2)만 불러왔다 → 통과. inspect도 같은 환경·cwd로 돈다."""
+        p = self.settings()
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(2, [p]))
+        self.go("grok", "안녕")
+        self.fin()
+        ins = self.entries(event="inspect")
+        self.assertEqual(len(ins), 1)
+        self.assertEqual(ins[0]["argv"], ["inspect", "--json"])
+        self.assertEqual(ins[0]["cwd"], os.path.realpath(os.path.join(self.home, "proj")))
+        self.assertEqual(ins[0]["env"]["_GROK_CLAUDE_MARKER_OVERRIDE"], "1")
+        self.assertIsNone(ins[0]["env"]["XAI_API_KEY"])
+
+    def test_bypass_rule_refused(self):
+        """표시 변수가 안 먹은 실측 모양: allow 2 + deny·ask 2 + 모든 도구 허용 1 = 5 → 거절."""
+        p = self.settings()
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(5, [p]))
+        self.refused("permission guard")
+
+    def test_non_bypass_settings_allow_rules_pass(self):
+        p = self.settings(mode="default")
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(4, [p]))
+        self.go("grok", "안녕")
+        self.fin()
+
+    def test_config_always_approve_refused(self):
+        cfg = os.path.join(self.home, ".grok", "config.toml")
+        os.makedirs(os.path.dirname(cfg))
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write('[cli]\nauto_update = true\n\n[ui]\nyolo = false\npermission_mode = "always-approve"\n')
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(0, layers=[cfg]))
+        self.refused("always-approve")
+
+    def test_inspect_failure_and_bad_output_refused(self):
+        self.use("grok", FAKE_GROK_INSPECT_FAIL="1")
+        self.refused("grok inspect failed")
+        with mock.patch.dict(os.environ, {"FAKE_GROK_INSPECT_FAIL": "", "FAKE_GROK_INSPECT": "not json"}):
+            self.refused("grok inspect failed")
+        with mock.patch.dict(os.environ, {"FAKE_GROK_INSPECT_FAIL": "", "FAKE_GROK_INSPECT": '{"permissions": {}}'}):
+            self.refused("permissions.loaded/sources missing")
+
+    def test_cache_reused_and_new_binary_rechecks(self):
+        """같은 grok·cwd·설정 파일이면 다시 열 때(session/load) inspect를 다시 돌리지 않는다. grok이 바뀌면(업데이트)
+        다시 보고, 그때 우회가 먹으면 다시 열기도 막는다."""
+        p = self.settings()
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(2, [p]))
+        self.go("grok", "안녕")
+        self.fin()
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual(len(self.entries(event="inspect")), 1)
+        # grok 업데이트: 실행 파일 내용·mtime이 바뀐다 → 다시 inspect, 이번엔 우회가 먹는다 → 다시 열기 거절
+        exe = os.path.join(self.bin, "grok")
+        with open(exe, "a", encoding="utf-8") as f:
+            f.write("# 1.0.101\n")
+        os.utime(exe, (time.time() + 5, time.time() + 5))
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        with mock.patch.dict(os.environ, {"FAKE_GROK_INSPECT": self.inspect_out(5, [p])}):
+            self.assertEqual(self.say("셋")[0], 200)
+            wait_for(lambda: len(self.entries(event="inspect")) == 2)
+            wait_for(lambda: not self.app.acp.busy(self.tid))
+        self.assertEqual(len(self.entries("session/prompt")), 2)  # 프로세스를 다시 띄우지 않았다
+        self.assertEqual(len(self.entries("session/load")), 1)
+
+    def test_settings_change_rechecks(self):
+        p = self.settings()
+        self.use("grok", FAKE_GROK_INSPECT=self.inspect_out(2, [p]))
+        self.go("grok", "안녕")
+        self.fin()
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("\n")
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertEqual(len(self.entries(event="inspect")), 2)
+
+    def test_other_agents_not_inspected(self):
+        self.use("gemini")
+        self.go("gemini", "안녕")
+        self.fin()
+        self.assertEqual(self.entries(event="inspect"), [])
+
+
+class GrokVerdictUnitTests(unittest.TestCase):
+    def test_shapes(self):
+        for bad in (None, [], {}, {"permissions": []}, {"permissions": {"loaded": True, "sources": []}},
+                    {"permissions": {"loaded": 1, "sources": "x"}}, {"permissions": {"loaded": 1, "sources": [3]}}):
+            self.assertFalse(hr.grok_inspect_verdict(bad)[0], bad)
+        ok, why, _ = hr.grok_inspect_verdict({"permissions": {"loaded": 0, "sources": []}})
+        self.assertTrue(ok, why)
+        self.assertFalse(hr.grok_inspect_verdict({"permissions": {"loaded": 1, "sources": []}})[0])
+        missing = {"permissions": {"loaded": 0, "sources": ["/nonexistent/settings.json (settings)"]}}
+        self.assertFalse(hr.grok_inspect_verdict(missing)[0])
+
+    def test_config_mode_with_and_without_tomllib(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        cases = [('[ui]\npermission_mode = "Auto"  # x\n', "auto"), ('ui.permission_mode = "ask"\n', "ask"),
+                 ('[ui]\napproval_mode = "always-approve"\n', "always-approve"),
+                 ('[cli]\npermission_mode = "always-approve"\n[ui]\nyolo = false\n', None)]
+        for i, (text, want) in enumerate(cases):
+            path = os.path.join(d, "c%d.toml" % i)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.assertEqual(hr._grok_config_mode(path), want, text)
+            with mock.patch.dict(sys.modules, {"tomllib": None}):
+                self.assertEqual(hr._grok_config_mode(path), want, text)
 
 
 def ta_mode(name):
@@ -329,11 +510,10 @@ class CatalogStartTests(MoreBase):
 
     def test_no_hc(self):
         by = self.catalog()
-        for a in ("gemini", "copilot", "cursor", "opencode", "qwen"):
+        for a in ("gemini", "copilot", "cursor", "opencode", "qwen", "grok"):
             self.assertEqual((by[a]["installed"], by[a]["needs_hc"], by[a]["prompt"], by[a]["prompt_required"]),
                              (True, False, True, True), a)
-        for a in ("amp", "grok"):
-            self.assertEqual((by[a]["installed"], by[a]["needs_hc"]), (False, True), a)
+        self.assertEqual((by["amp"]["installed"], by["amp"]["needs_hc"]), (False, True))
         self.assertNotIn("opencode-local", by)
         self.assertTrue(by["claude"]["prompt_required"])
 
@@ -449,6 +629,25 @@ class RecordTests(MoreBase):
         self.assertEqual(hr.acp_find_transcript("gemini", UUID, self.home), os.path.realpath(gp))
         for agent in ("cursor", "opencode", "opencode-local"):
             self.assertIsNone(hr.acp_find_transcript(agent, UUID, self.home), agent)
+
+    def test_grok_transcript_registered(self):
+        """Grok ACP 세션 기록: ~/.grok/sessions/<URL 인코딩 cwd>/<id>/updates.jsonl(hc 경로와 같은 파일)을 찾아 대화 보기에 쓴다."""
+        upd = lambda kind, text: {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": UUID, "update": {
+            "sessionUpdate": kind, "content": {"type": "text", "text": text}}}}
+        gp = self.write(os.path.join(".grok", "sessions", "%2Fw%2Fproj", UUID, "updates.jsonl"),
+                        [upd("user_message_chunk", "안녕"), upd("agent_message_chunk", "ok grok")])
+        self.write(os.path.join(".grok", "sessions", "%2Fw%2Fproj", "other-0000", "updates.jsonl"), [{}])
+        self.assertEqual(hr.acp_find_transcript("grok", UUID, self.home), os.path.realpath(gp))
+        self.assertEqual(hr.hook_transcript_path(gp, self.home), os.path.realpath(gp))
+        self.use("grok")
+        self.go("grok", "안녕")
+        self.fin()
+        self.assertEqual(self.app.hooks.sessions[self.tid]["transcript"], os.path.realpath(gp))
+        out = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]
+        texts = [(t["role"], p["text"]) for t in out["turns"] for p in t["parts"] if p["kind"] == "text"]
+        self.assertEqual(texts, [("user", "안녕"), ("assistant", "ok grok")])
+        row = self.row()
+        self.assertEqual((row["agent"], row["agent_kind"], row["preview"]), ("grok", "grok", "ok grok"))
 
     def test_symlink_and_outside_rejected(self):
         outside = os.path.join(self.tmp, "events.jsonl")

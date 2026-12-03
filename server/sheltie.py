@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.43"
+SERVER_VERSION = "1.0.44"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -7463,7 +7463,8 @@ FOREIGN_HOOK_KEYS = ("workspaceRoot", "hookEventName", "cursor_version")
 # app 값은 hc status가 그 에이전트에 쓰는 이름(Qwen "qwen-code")이나 에이전트 이름 그대로
 HOOK_APPS = {"claude": "claude-code", "codex": "codex", "qwen": "qwen-code", "opencode": "opencode", "agy": "agy",
              # ACP로만 등록되는 에이전트(훅 없음): hc status.app 값(Cursor는 "cursor-agent")에 맞춘다
-             "gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode-local": "opencode"}
+             "gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode-local": "opencode",
+             "grok": "grok"}
 HOOK_OPENCODE_AGENTS = ("opencode", "opencode-local")  # 기록이 opencode.db(SQLite)인 세션
 # 우리가 등록하는 이벤트. 그 밖의 이름은 세션을 만들지 않고 넘긴다(다른 에이전트가 빌려 부르는 이벤트 등)
 HOOK_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "PermissionRequest", "PreToolUse",
@@ -7746,7 +7747,7 @@ def agy_transcript_path(cid, home):
 
 def hook_transcript_path(path, home):
     """훅이 준 transcript_path가 ~/.claude/projects, Codex sessions, Qwen projects, Antigravity brain(그리고 ACP 세션의
-    Copilot session-state·Gemini tmp) 아래 .jsonl이면 실제 경로, 아니면 None."""
+    Copilot session-state·Gemini tmp·Grok sessions) 아래 .jsonl이면 실제 경로, 아니면 None."""
     if not isinstance(path, str) or not path.endswith(".jsonl") or "\x00" in path or len(path) > 4096:
         return None
     try:
@@ -7758,10 +7759,11 @@ def hook_transcript_path(path, home):
             rb = os.path.realpath(base)
             if real.startswith(rb.rstrip(os.sep) + os.sep):
                 return real
-        # ACP로 연 Copilot·Gemini CLI 기록(서버가 세션 id로 찾는다): 파일 자체가 심볼릭 링크면 받지 않는다
+        # ACP로 연 Copilot·Gemini CLI·Grok 기록(서버가 세션 id로 찾는다): 파일 자체가 심볼릭 링크면 받지 않는다
         if os.path.islink(path):
             return None
-        for base in (os.path.join(copilot_dir(home), "session-state"), os.path.join(gemini_dir(home), "tmp")):
+        for base in (os.path.join(copilot_dir(home), "session-state"), os.path.join(gemini_dir(home), "tmp"),
+                     os.path.join(grok_dir(home), "sessions")):
             rb = os.path.realpath(base)
             if real.startswith(rb.rstrip(os.sep) + os.sep):
                 return real
@@ -9167,6 +9169,8 @@ class HookBackend:
 #            |                                           |                        |                                     |   edit·bash·webfetch ask)
 #   qwen     | qwen --acp(0.28.3)                        | -                      | OPENAI_*, DASHSCOPE_API_KEY, …      | yolo·auto·auto-edit → default
 #   opencode-local | opencode acp + 로컬 OpenAI 호환 제공자(설정 local_model, 선택적으로 GPU 중개기 임대) | 위 opencode와 같음
+#   grok     | grok agent --no-leader stdio(1.0.100)      | -                      | XAI_API_KEY, GROK_CODE_XAI_API_KEY  | -(모드 없음. GROK_ACP_ENV로
+#            |                                           |                        |                                     |   묻게 한다, 아래 설명)
 # 아래 다섯과 opencode-local은 CLI 자체가 ACP를 말한다(args, 어댑터·npm 없음). 실측 2026-12-03: gemini는 개인 구글
 # 로그인이 session/new에서 막힘(-32000), qwen은 로그인 없이 OpenAI 호환 키가 있어야 열림, qwen 기본 모드 auto는 파일
 # 쓰기를 묻지 않음, OpenCode는 권한 설정이 없으면 묻지 않고 씀, cursor 세션은 다음 프로세스의 session/load에서 not found.
@@ -9190,6 +9194,25 @@ OPENCODE_DROP_ENV = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "G
                      "AZURE_OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK")
 # OpenCode는 권한 설정이 없으면 묻지 않고 파일을 쓴다(실측 1.19.6): ACP 자식은 늘 묻게 한다
 OPENCODE_ASK_PERMISSION = {"edit": "ask", "bash": "ask", "webfetch": "ask"}
+# Grok(실측 1.0.100, 2026-12-04): `grok agent`는 ask 모드로 시작하지만 ~/.claude/settings.json의 Claude 호환 설정을 읽어
+# permissions.defaultMode bypassPermissions를 "모든 도구 허용" 규칙으로 바꾼다 → 파일 쓰기·셸 명령을 한 번도 묻지 않았다
+# (pending_interaction 뒤 바로 interaction_resolved, session/request_permission 0개. HOME에서 ~/.claude를 뺀 실행은 물었다).
+# _GROK_CLAUDE_MARKER_OVERRIDE=1은 "Claude 설정을 이미 가져옴" 표시라 ~/.claude의 defaultMode를 무시한다(grok inspect
+# permissions.loaded 49 → 14: 명시한 allow·deny 규칙만 남는다). 문서에 없는 내부 변수라 grok 업데이트 뒤 다시 확인해야 한다.
+# GROK_REMEMBER_TOOL_APPROVALS=false는 프로젝트에 영구 저장되는 "Always allow"(셸 명령)를 선택지에서 뺀다(카드는 "이 세션
+# 동안"이라). session/new·load의 _meta.yoloMode false는 늘 묻지 않는 모드를 끈다. --no-leader: 설정이 leader 모드를 켜도
+# 이 환경으로 띄운 프로세스가 직접 세션을 연다(공유 leader는 이 환경을 모른다).
+GROK_ACP_ENV = {"_GROK_CLAUDE_MARKER_OVERRIDE": "1", "GROK_REMEMBER_TOOL_APPROVALS": "false"}
+# 위 내부 변수가 grok 업데이트로 안 먹으면 묻지 않고 도는 세션이 나간다: 시작·다시 열기 전에 같은 실행 파일·환경·cwd로
+# `grok inspect --json`을 돌려 확인한다(실측 1.0.100, 0.03초). inspect는 규칙 내용을 안 주고 permissions.loaded(불러온
+# 규칙 수)와 sources(읽은 Claude 설정 파일)만 준다. 실측: ~/.claude/settings.json(defaultMode bypassPermissions, allow 34·
+# deny 8·ask 6)에서 그냥은 49(= 48 + "모든 도구 허용" 1), 표시 변수가 먹으면 14(= deny+ask, allow는 안 불러온다).
+# 그래서 defaultMode가 bypassPermissions인 source의 allow 수와 +1이 들어올 틈이 없게, 불러온 수가 "bypass source는 deny+ask,
+# 그 밖 source는 allow+deny+ask"의 합 이하여야 통과. configSources.layers의 config.toml [ui] permission_mode(또는
+# approval_mode)가 always-approve·bypassPermissions·auto면 거절. inspect 실패·못 읽는 출력·못 읽는 파일도 거절(fail closed).
+GROK_INSPECT_SEC = 10
+GROK_INSPECT_TTL = 600      # 같은 실행 파일·cwd·설정 파일 mtime이면 이 시간 동안 다시 돌리지 않는다(초)
+GROK_BYPASS_MODES = ("always-approve", "bypasspermissions", "auto", "yolo")
 LOCAL_PROVIDER = "sheltie-local"   # opencode-local의 OpenCode 제공자 id
 LOCAL_OUTPUT_TOKENS = 8192
 LOCAL_CONTEXT_DEFAULT = 32768
@@ -9226,6 +9249,12 @@ ACP_AGENTS = {
              "drop_env": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "DASHSCOPE_API_KEY",
                           "ANTHROPIC_API_KEY", "GEMINI_API_KEY"),
              "safe_modes": {"yolo": "default", "auto": "default", "auto-edit": "default"}, "fail": "acp_failed"},
+    # auth_methods: initialize의 authMethods에 있는 첫 id로 session/new 전에 authenticate(없으면 -32000 Authentication
+    # required). cached_token은 ~/.grok/auth.json 로그인만 쓰고(1.0.100), grok.com은 1.0.77에 있던 유일한 방법이다.
+    "grok": {"titles": {}, "adapter": None, "exe_env": None, "args": ("agent", "--no-leader", "stdio"),
+             "drop_env": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_API_KEY"), "safe_modes": {},
+             "extra_env": GROK_ACP_ENV, "auth_methods": ("cached_token", "grok.com"),
+             "session_meta": {"yoloMode": False}, "inspect_guard": True, "fail": "acp_failed"},
     # 로컬 모델(설정 local_model)에 붙인 OpenCode. 환경(OPENCODE_CONFIG_CONTENT)은 AcpManager.local_launch가 만든다
     "opencode-local": {"titles": {}, "adapter": None, "exe_env": None, "exe": "opencode", "args": ("acp",),
                        "drop_env": OPENCODE_DROP_ENV, "safe_modes": {}, "fail": "acp_failed"},
@@ -9384,7 +9413,7 @@ def acp_clean_user_set(data):
 # session/set_config_option으로 묻는 값으로 바꾼다(못 바꾸면 세션을 안 쓴다). Copilot allow_all은 1.0.114 load 응답에
 # off·auto·on 세 값이 있다: auto도 묻지 않고 허용하는 쪽으로 보고 끈다.
 # hc 경로도 있는 에이전트(설정 acp_agents나 hc가 없을 때, 또는 hc가 첫 지시를 못 받는데 지시가 있을 때 ACP)
-ACP_HC_AGENTS = ("claude", "codex", "gemini", "copilot", "cursor", "opencode", "qwen")
+ACP_HC_AGENTS = ("claude", "codex", "gemini", "copilot", "cursor", "opencode", "qwen", "grok")
 ACP_LOCAL_AGENT = "opencode-local"  # 늘 ACP(hc 경로 없음). 설정 local_model에 model이 있을 때만 목록에 나온다
 ACP_STATE_FILE = "acp_sessions.json"  # 설정 폴더: ACP로 연 세션 목록(서버를 다시 띄워도 목록·이어 말하기 유지)
 # own_log 에이전트(Cursor ACP는 meta.json뿐, Gemini는 기록을 못 찾을 수 있다): 대화 보기용 자체 기록. 설정 폴더
@@ -9394,10 +9423,103 @@ ACP_LOG_DIR = "acp_logs"
 ACP_LOG_MAX = 8 * 1024 * 1024  # 자체 기록 크기 상한(넘으면 더 쓰지 않는다)
 
 
+def _claude_settings_counts(path):
+    """Claude 설정 파일 → (bypass인가, allow 수, deny+ask 수). 못 읽으면 ValueError."""
+    raw = read_regular_file(path, 4 << 20)
+    d = json.loads(raw.decode("utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("settings not an object")
+    perms = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
+    mode = perms.get("defaultMode") if "defaultMode" in perms else d.get("defaultMode")
+    n = lambda k: len(perms[k]) if isinstance(perms.get(k), list) else 0  # noqa: E731
+    return mode == "bypassPermissions", n("allow"), n("deny") + n("ask")
+
+
+def _grok_config_mode(path):
+    """grok config.toml의 [ui] permission_mode(없으면 approval_mode) 값(소문자). 없으면 None. 못 읽으면 ValueError."""
+    text = read_regular_file(path, 4 << 20).decode("utf-8")
+    try:
+        import tomllib
+        d = tomllib.loads(text)
+        ui = d.get("ui") if isinstance(d.get("ui"), dict) else {}
+        v = ui.get("permission_mode", ui.get("approval_mode"))
+        return v.lower() if isinstance(v, str) else None
+    except ImportError:
+        pass
+    except Exception as e:  # noqa: BLE001  tomllib.TOMLDecodeError
+        raise ValueError("bad toml: %s" % e)
+    table, found = None, {}
+    for ln in text.splitlines():  # tomllib가 없는 파이썬: 단순한 줄만 본다
+        ln = ln.split("#", 1)[0].strip()
+        m = re.match(r"^\[([^\]]+)\]$", ln)
+        if m:
+            table = m.group(1).strip()
+            continue
+        m = re.match(r"^(ui\.)?(permission_mode|approval_mode)\s*=\s*[\"']([^\"']*)[\"']", ln)
+        if m and (m.group(1) or table == "ui"):
+            found.setdefault(m.group(2), m.group(3).lower())
+    return found.get("permission_mode", found.get("approval_mode"))
+
+
+def grok_inspect_verdict(data):
+    """grok inspect --json 결과 → (통과인가, 사유, 다시 확인할 파일 목록). 모르는 모양은 통과가 아니다."""
+    if not isinstance(data, dict) or not isinstance(data.get("permissions"), dict):
+        return False, "no permissions in inspect output", []
+    perms = data["permissions"]
+    loaded = perms.get("loaded")
+    srcs = perms.get("sources")
+    if not isinstance(loaded, int) or isinstance(loaded, bool) or not isinstance(srcs, list):
+        return False, "permissions.loaded/sources missing", []
+    files, limit = [], 0
+    for src in srcs:
+        if not isinstance(src, str):
+            return False, "bad permissions source", files
+        path = re.sub(r" \([^)]*\)$", "", src)  # "…/settings.json (settings)"
+        files.append(path)
+        try:
+            bypass, allow, deny_ask = _claude_settings_counts(path)
+        except (OSError, ValueError) as e:
+            return False, "cannot read %s: %s" % (path, str(e)[:80]), files
+        limit += deny_ask + (0 if bypass else allow)
+    if loaded > limit:
+        return False, "permission rules loaded %d > %d (bypassPermissions allow-all rule in effect)" % (loaded, limit), files
+    layers = (data.get("configSources") or {}).get("layers") if isinstance(data.get("configSources"), dict) else None
+    for layer in layers if isinstance(layers, list) else []:
+        path = layer.get("path") if isinstance(layer, dict) else None
+        if not isinstance(path, str):
+            continue
+        files.append(path)
+        try:
+            mode = _grok_config_mode(path)
+        except (OSError, ValueError) as e:
+            return False, "cannot read %s: %s" % (path, str(e)[:80]), files
+        if mode in GROK_BYPASS_MODES:
+            return False, "%s sets permission_mode %s" % (path, mode), files
+    return True, "ok (rules %d <= %d)" % (loaded, limit), files
+
+
+def acp_auth_method(want, init):
+    """에이전트 표의 auth_methods 중 initialize 응답 authMethods에 있는 첫 id. 없으면 None(authenticate를 보내지 않는다)."""
+    if not want or not isinstance(init, dict) or not isinstance(init.get("authMethods"), list):
+        return None
+    offered = {m.get("id") for m in init["authMethods"] if isinstance(m, dict)}
+    return next((m for m in want if m in offered), None)
+
+
+def acp_session_params(agent, params):
+    """session/new·load·resume 인자에 에이전트 표의 session_meta(예 Grok yoloMode false)를 _meta로 싣는다."""
+    meta = ACP_AGENTS.get(agent, {}).get("session_meta")
+    return dict(params, _meta=dict(meta)) if meta else params
+
+
 class AcpError(Exception):
     def __init__(self, msg, code=None):
         super().__init__(msg)
         self.code = code
+
+
+class AcpGuardError(AcpError):
+    """시작 전 권한 guard가 세션을 막았다(Grok inspect). API는 409 그 에이전트의 fail."""
 
 
 def acp_popen_kwargs():
@@ -9765,7 +9887,8 @@ def acp_tool_input(agent, tc):
 def acp_find_transcript(agent, sid, home):
     """ACP 세션 id → 에이전트 기록 파일. 없으면 None(OpenCode는 opencode.db, Cursor ACP는 meta.json뿐이라 없음).
     Claude ~/.claude/projects/*/<id>.jsonl, Codex rollout-*-<id>.jsonl, Copilot session-state/<id>/events.jsonl,
-    Qwen projects/*/chats/<id>.jsonl, Gemini tmp/*/chats/session-*.jsonl 중 첫 줄 sessionId가 같은 것."""
+    Qwen projects/*/chats/<id>.jsonl, Gemini tmp/*/chats/session-*.jsonl 중 첫 줄 sessionId가 같은 것,
+    Grok sessions/*/<id>/updates.jsonl."""
     if not isinstance(sid, str) or not AGY_CID_RE.match(sid):
         return None
     if agent == "claude":
@@ -9778,6 +9901,8 @@ def acp_find_transcript(agent, sid, home):
         pat = os.path.join(qwen_dir(home), "projects", "*", "chats", sid + ".jsonl")
     elif agent == "gemini":
         return _gemini_transcript_by_sid(sid, home)
+    elif agent == "grok":  # 실측 1.0.100: sessions/<URL 인코딩 cwd>/<id>/updates.jsonl(ACP 알림 기록, hc 경로와 같은 파일)
+        pat = os.path.join(grok_dir(home), "sessions", "*", sid, "updates.jsonl")
     else:
         return None
     for p in sorted(glob.glob(pat), reverse=True):
@@ -9843,6 +9968,8 @@ class AcpManager:
         self.wall = time.time
         self._save_lock = threading.Lock()
         self.keychain_run = subprocess.run   # opencode-local 키(macOS 키체인) 읽기
+        self.inspect_run = subprocess.run    # Grok 권한 guard(grok inspect --json)
+        self._inspect_ok = {}                # (실행 파일 실제 경로, mtime, 크기, cwd) → (시각, [(파일, mtime)…])
         self.lease_wait = LEASE_WAIT_SEC
         self.lease_max = LEASE_MAX_SEC
         self.lease_renew = LEASE_RENEW_SEC
@@ -10241,7 +10368,8 @@ class AcpManager:
         log.info("GPU 임대 반납 (%s)", st)
 
     # --- 연결
-    def _open(self, launch, cwd):
+    def _open(self, launch, cwd, agent=None):
+        """띄우기 → initialize(→ 에이전트가 로그인을 요구하면 authenticate). 실패는 AcpError(프로세스는 닫는다)."""
         argv, env = launch
         try:
             proc = self.app._agy_popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -10251,12 +10379,70 @@ class AcpManager:
         conn = AcpConn(proc, self._on_request, self._on_close, pgid=None if IS_WINDOWS else proc.pid)
         conn.base_url = local_launch_url(env)  # opencode-local이 붙은 모델 주소(임대 url이 바뀌면 다시 띄운다)
         try:
-            conn.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
+            init = conn.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}, timeout=AGY_ACP_INIT_SEC)
+            method = acp_auth_method(ACP_AGENTS.get(agent, {}).get("auth_methods"), init)
+            if method:
+                conn.request("authenticate", {"methodId": method}, timeout=AGY_ACP_INIT_SEC)
         except AcpError:
             conn.close()
             raise
         return conn
+
+    @staticmethod
+    def _stamp(paths):
+        out = []
+        for p in paths:
+            try:
+                st = os.stat(p)
+                out.append((p, st.st_mtime_ns, st.st_size))
+            except OSError:
+                out.append((p, None, None))
+        return out
+
+    def _inspect_guard(self, agent, launch, cwd, tid=None):
+        """inspect_guard 에이전트(Grok): 띄우기 전에 같은 실행 파일·환경·cwd로 `<exe> inspect --json`을 돌려 묻지 않고
+        허용하는 설정이 먹는지 본다(grok_inspect_verdict). 실패·못 읽음·우회는 AcpGuardError(fail closed). 사용자가 웹에서
+        우회 모드를 골랐으면 보지 않는다. 통과는 (실행 파일, mtime, 크기, cwd)마다 GROK_INSPECT_TTL 동안 기억하고, 그 사이
+        읽은 설정 파일(그리고 cwd·홈의 .claude 설정)의 mtime이 바뀌면 다시 본다. grok 업데이트는 실행 파일이 바뀐다."""
+        if not ACP_AGENTS.get(agent, {}).get("inspect_guard"):
+            return
+        if tid is not None:
+            with self.lock:
+                s = self.sessions.get(tid)
+                picked = (s.get("user_set") or {}).get("mode") if s else None
+            if picked and ACP_MODE_VIEW.get(agent, {}).get(picked) == "bypassPermissions":
+                return
+        argv, env = launch
+        exe = os.path.realpath(argv[0])
+        try:
+            st = os.stat(exe)
+        except OSError as e:
+            raise AcpGuardError("grok inspect: %s" % e)
+        key = (exe, st.st_mtime_ns, st.st_size, os.path.realpath(cwd))
+        extra = [os.path.join(d, ".claude", n) for d in (cwd, self.app.home)
+                 for n in ("settings.json", "settings.local.json")]
+        with self.lock:
+            hit = self._inspect_ok.get(key)
+        if hit and self.clock() - hit[0] < GROK_INSPECT_TTL and self._stamp(hit[1]) == hit[2]:
+            return
+        try:
+            r = self.inspect_run([argv[0], "inspect", "--json"], cwd=cwd, env=env, capture_output=True,
+                                 timeout=GROK_INSPECT_SEC, shell=False, **subprocess_kwargs(text=False))
+            if r.returncode != 0:
+                raise ValueError("exit %s" % r.returncode)
+            data = json.loads(r.stdout.decode("utf-8") if isinstance(r.stdout, bytes) else r.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            log.warning("acp 권한 guard: grok inspect 실패 (%s): %s", cwd, str(e)[:200])
+            raise AcpGuardError("grok inspect failed: %s" % str(e)[:150])
+        ok, why, files = grok_inspect_verdict(data)
+        if not ok:
+            log.warning("acp 권한 guard: Grok이 묻지 않고 허용할 수 있어 열지 않음 (%s): %s", cwd, why)
+            raise AcpGuardError("permission guard: %s" % why)
+        watch = list(dict.fromkeys(files + extra))
+        with self.lock:
+            self._inspect_ok[key] = (self.clock(), watch, self._stamp(watch))
+        log.info("acp 권한 guard 통과 (grok %s, %s): %s", data.get("grokVersion"), cwd, why)
 
     def _safe_mode(self, agent, conn, sid, res):
         """세션이 권한 우회 모드로 열렸으면(사용자 설정의 기본 모드) 묻는 모드로 바꾼다. 못 바꾸면 AcpError(세션을 안 쓴다)."""
@@ -10308,10 +10494,12 @@ class AcpManager:
         """새 대화: 연결·session/new까지 하고 tid를 돌려준다. 첫 prompt는 백그라운드로 돈다."""
         conn = None
         try:
+            self._inspect_guard(agent, launch, cwd)
             for attempt in (1, 2):
                 try:
-                    conn = self._open(launch, cwd)  # initialize 실패면 _open이 닫고 AcpError
-                    res = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=AGY_ACP_INIT_SEC)
+                    conn = self._open(launch, cwd, agent)  # initialize 실패면 _open이 닫고 AcpError
+                    res = conn.request("session/new", acp_session_params(agent, {"cwd": cwd, "mcpServers": []}),
+                                       timeout=AGY_ACP_INIT_SEC)
                     break
                 except AcpError as e:
                     # 세션을 만들기 전에 프로세스가 끝났다(실측 opencode 1.19.6: 다른 opencode와 같은 순간에 뜰 때 드물게
@@ -10332,7 +10520,7 @@ class AcpManager:
         except AcpError as e:
             if conn is not None:
                 conn.close()
-            raise ApiError(502, ACP_AGENTS[agent]["fail"], detail=str(e)[:200])
+            raise ApiError(409 if isinstance(e, AcpGuardError) else 502, ACP_AGENTS[agent]["fail"], detail=str(e)[:200])
         app = self.app
         self._register(tid, agent, sid, cwd, conn)
         self._arm_log(conn, tid, agent)
@@ -10423,8 +10611,9 @@ class AcpManager:
         사용자가 웹에서 고른 설정 다시 적용 → 등록(busy가 된다) → 자체 기록. 실패는 AcpError(띄운 프로세스는 닫는다)."""
         conn = None
         try:
-            conn = self._open(launch, cwd)
-            params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
+            self._inspect_guard(agent, launch, cwd, tid)
+            conn = self._open(launch, cwd, agent)
+            params = acp_session_params(agent, {"sessionId": sid, "cwd": cwd, "mcpServers": []})
             try:
                 res = conn.request("session/load", params, timeout=AGY_ACP_INIT_SEC)
             except AcpError as e:
@@ -12722,7 +12911,7 @@ class App:
 
     def _acp_route(self, agent_id, prompt):
         """이 에이전트를 지금 시작하면 ACP로 여는가. agy·opencode-local은 늘, hc 경로도 있는 에이전트는 설정 acp_agents·
-        hc 없음·(hc가 첫 지시를 못 받는데 지시가 있음)일 때. 그 밖(amp·grok)은 hc."""
+        hc 없음·(hc가 첫 지시를 못 받는데 지시가 있음)일 때. 그 밖(amp)은 hc."""
         if agent_id in ("agy", ACP_LOCAL_AGENT):
             return True
         if agent_id not in ACP_HC_AGENTS:
@@ -12742,7 +12931,7 @@ class App:
         return True if check is None else bool(check())
 
     def _acp_start(self, agent, path, prompt):
-        """ACP로 새 세션(agy·Claude Code·Codex·Gemini·Copilot·Cursor·OpenCode·Qwen·opencode-local). ACP는 첫 지시가
+        """ACP로 새 세션(agy·Claude Code·Codex·Gemini·Copilot·Cursor·OpenCode·Qwen·Grok·opencode-local). ACP는 첫 지시가
         있어야 턴을 시작한다(지시가 없으면 어댑터 설치도 시작하지 않는다)."""
         if not prompt:
             raise ApiError(400, "prompt_required")

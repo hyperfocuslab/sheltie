@@ -39,9 +39,9 @@
     stop: '<svg viewBox="0 0 10 10"><rect width="10" height="10" rx="2"/></svg>',
     check: '<svg class="ico" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></svg>',
   };
-  // 에이전트 id → 마크. opencode-local 처럼 '-' 뒤가 붙은 id 는 앞부분의 마크. 단색(codex·cursor·copilot)은 마스크로 그려 글자색을 따른다.
+  // 에이전트 id → 마크. opencode-local 처럼 '-' 뒤가 붙은 id 는 앞부분의 마크. 단색(codex·cursor·copilot·grok)은 마스크로 그려 글자색을 따른다.
   const MARK_IMG = { claude: "agent-claude.svg", agy: "agent-agy.png", amp: "agent-amp.svg", gemini: "agent-gemini.svg", opencode: "agent-opencode.svg", qwen: "agent-qwen.svg" };
-  const MARK_MASK = { codex: "agent-codex.svg", cursor: "agent-cursor.svg", copilot: "agent-copilot.svg" };
+  const MARK_MASK = { codex: "agent-codex.svg", cursor: "agent-cursor.svg", copilot: "agent-copilot.svg", grok: "agent-grok.svg" };
   function mark(kind) {
     const base = String(kind || "").split("-")[0];
     const label = esc(agentName(kind));

@@ -11,7 +11,9 @@ modes·configOptions, "perm"은 그 에이전트의 권한 요청 선택지(opti
 qwen은 craft/drainMidTurnQueue 요청과 qwen/notify 알림을 먼저 보낸다(우리 답은 event "reply"로 남김).
 FAKE_ACP_ALLOW_ALL(copilot allow_all 현재 값), FAKE_ACP_NO_SET_CONFIG(set_config_option 거절), FAKE_ACP_SIZE(usage size),
 FAKE_ACP_DIE_ONCE(파일 경로: 처음 한 번은 initialize 전에 끝남), FAKE_ACP_CONFIG(스타일 없는 Claude 모양에 모델·노력
-configOptions를 더함). session/set_mode·set_config_option으로 바꾼 값은 이 프로세스 안에서 기억해 다음 응답에 싣는다
+configOptions를 더함). grok 스타일(실측 1.0.100): initialize authMethods(FAKE_ACP_AUTH_METHODS, 쉼표), authenticate
+전 session/new·load는 -32000 Authentication required, modes 없음, configOptions model·reasoning_effort, "perm"은
+_x.ai/ 알림·요청(id 있음)을 먼저 보낸다. argv가 "inspect"면 grok inspect --json 흉내(inspect()). session/set_mode·set_config_option으로 바꾼 값은 이 프로세스 안에서 기억해 다음 응답에 싣는다
 (set_config_option 응답은 실측처럼 전체 configOptions)."""
 import json
 import os
@@ -25,7 +27,9 @@ SID = os.environ.get("FAKE_ACP_SID", "dbc10b8b-8d2b-4d49-9cb7-28819538b821")
 ENV_KEYS = ("CLAUDE_CODE_EXECUTABLE", "CODEX_PATH", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
             "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
             "GOOGLE_APPLICATION_CREDENTIALS", "CURSOR_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "DASHSCOPE_API_KEY",
-            "OPENROUTER_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_CONFIG_CONTENT", "GITHUB_TOKEN")
+            "OPENROUTER_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_CONFIG_CONTENT", "GITHUB_TOKEN",
+            "XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_API_KEY", "_GROK_CLAUDE_MARKER_OVERRIDE",
+            "GROK_REMEMBER_TOOL_APPROVALS")
 STYLE = os.environ.get("FAKE_ACP_STYLE")
 COPILOT_MODE = "https://agentclientprotocol.com/protocol/session-modes#"
 STYLE_MODE = {"copilot": COPILOT_MODE + "agent", "qwen": "auto", "gemini": "default", "cursor": "agent"}
@@ -41,6 +45,10 @@ STYLE_OPTS = {
               "name": "Switch to Default Mode and allow once (recommended)", "kind": "allow_once"},
              {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}],
 }
+# grok 1.0.100 셸 명령(GROK_REMEMBER_TOOL_APPROVALS=false라 영구 "Always allow"·"reject-always"가 없다)
+STYLE_OPTS["grok"] = [{"optionId": "allow-once", "name": "Yes, proceed", "kind": "allow_once"},
+                      {"optionId": "reject-once", "name": "No, and tell Grok what to do differently",
+                       "kind": "reject_once"}]
 STYLE_OPTS["gemini"] = STYLE_OPTS["cursor"] = [
     {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
     {"optionId": "proceed_always", "name": "Allow always", "kind": "allow_always"},
@@ -51,6 +59,7 @@ cancel = threading.Event()
 waiters = {}
 nperm = [0]
 chosen = {}  # set_mode("$mode")·set_config_option(configId)으로 바꾼 값
+authed = [False]
 
 
 def log(rec):
@@ -77,6 +86,15 @@ def config_options():
                 {"type": "select", "id": "allow_all", "name": "Allow all", "category": "permissions",
                  "currentValue": cur("allow_all", os.environ.get("FAKE_ACP_ALLOW_ALL", "off")),
                  "options": [{"value": "off"}, {"value": "auto"}, {"value": "on"}]}]
+    if STYLE == "grok":
+        return [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": cur("model", "grok-4.7"),
+                 "options": [{"value": "grok-4.7", "name": "Grok 4.7"}, {"value": "grok-4.7-build-fast", "name": "Grok 4.7 Fast"},
+                             {"value": "grok-4.6", "name": "Grok 4.6"}, {"value": "grok-4.5", "name": "Grok 4.5"}]},
+                {"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select",
+                 "currentValue": cur("reasoning_effort", "high"),
+                 "options": [{"value": v, "name": n} for v, n in (("xhigh", "Extra High"), ("high", "High"),
+                                                                    ("medium", "Medium"), ("low", "Low"))]}]
     if STYLE == "opencode":
         return [{"id": "model", "category": "model", "type": "select", "currentValue": cur("model", "opencode/big-pickle"),
                  "options": [{"value": "opencode/big-pickle", "name": "OpenCode/Big Pickle"},
@@ -104,6 +122,9 @@ def modes():
     out = {"modes": {"currentModeId": m, "availableModes": avail}} if m else {}
     if config_options() is not None:
         out["configOptions"] = config_options()
+    if STYLE == "grok":
+        out["models"] = {"currentModelId": cur("model", "grok-4.7"),
+                         "availableModels": [{"modelId": "grok-4.7", "name": "Grok 4.7"}]}
     if STYLE == "cursor":
         out["models"] = {"currentModelId": "grok-4.7[fast=true]",
                          "availableModels": [{"modelId": "grok-4.7[fast=true]", "name": "grok-4.7"}]}
@@ -147,6 +168,16 @@ def turn(rid, params):
             side_request("craft/drainMidTurnQueue", {"sessionId": SID, "todoStopGuardWatchQueuedPrompt": True})
         tc = {"toolCallId": "call_W2ff9i2VukcUPZtRtQsJfdat", "title": "printf 'ok' > hello.txt", "kind": "execute",
               "status": "pending", "locations": [], "rawInput": {"command": "printf 'ok' > hello.txt"}}
+        if STYLE == "grok":  # 실측: 권한 요청 전 _x.ai 알림들과 id 있는 _x.ai 요청(답이 method not found여도 턴이 간다)
+            tid_ = "call-af27ee0e-1bd9-4dca-8b3f-c8f722bcba0f-0"
+            send({"method": "_x.ai/session_notification", "params": {"sessionId": SID, "update": {
+                "sessionUpdate": "pending_interaction", "tool_call_id": tid_, "kind": "permission"}}})
+            side_request("_x.ai/mcp/servers_updated", {"mcpServers": []})
+            tc = {"toolCallId": tid_, "kind": "execute", "title": "Execute `printf 'ok' > hello.txt`",
+                  "rawInput": {"variant": "Bash", "command": "printf 'ok' > hello.txt", "description": "Write ok",
+                               "is_background": False},
+                  "_meta": {"x.ai/tool": {"version": 1, "name": "run_terminal_command", "kind": "execute",
+                                          "label": "Run Command", "read_only": False}}}
         prid, ev = ask(tc, STYLE_OPTS[STYLE])
         ev.wait(20)
         outcome = waiters[prid].get("outcome")
@@ -203,7 +234,21 @@ def turn(rid, params):
     send({"id": rid, "result": {"stopReason": stop}})
 
 
+def inspect():
+    """grok inspect --json 흉내: FAKE_GROK_INSPECT(JSON 글, 기본은 규칙 없는 통과 모양), FAKE_GROK_INSPECT_FAIL(끝 코드 1)."""
+    log({"event": "inspect", "argv": sys.argv[1:], "cwd": os.getcwd(),
+         "env": {k: os.environ.get(k) for k in ENV_KEYS}})
+    if os.environ.get("FAKE_GROK_INSPECT_FAIL"):
+        sys.stderr.write("inspect failed\n")
+        sys.exit(1)
+    sys.stdout.write(os.environ.get("FAKE_GROK_INSPECT") or json.dumps({
+        "grokVersion": "1.0.100", "permissions": {"sources": [], "loaded": 0}, "configSources": {"layers": []}}))
+    sys.exit(0)
+
+
 def main():
+    if sys.argv[1:2] == ["inspect"]:
+        inspect()
     log({"event": "start", "argv": sys.argv[1:], "cwd": os.getcwd(),
          "env": {k: os.environ.get(k) for k in ENV_KEYS}})
     if os.environ.get("FAKE_ACP_GRANDCHILD"):
@@ -225,7 +270,16 @@ def main():
             if once and not os.path.exists(once):
                 open(once, "w").close()
                 os._exit(1)
-            send({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+            init = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+            if STYLE == "grok":
+                init["authMethods"] = [{"id": x, "name": x} for x in
+                                       os.environ.get("FAKE_ACP_AUTH_METHODS", "cached_token,grok.com").split(",") if x]
+            send({"id": m["id"], "result": init})
+        elif meth == "authenticate":
+            authed[0] = True
+            send({"id": m["id"], "result": {"_meta": {"subscription_tier": "supergrok_lite"}}})
+        elif meth in ("session/new", "session/load", "session/resume") and STYLE == "grok" and not authed[0]:
+            send({"id": m["id"], "error": {"code": -32000, "message": "Authentication required"}})
         elif meth == "session/new":
             send({"id": m["id"], "result": dict({"sessionId": SID}, **modes())})
         elif meth in ("session/load", "session/resume"):
