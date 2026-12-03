@@ -453,6 +453,22 @@ class RecordTests(MoreBase):
         self.assertEqual(self.app.hooks.sessions[self.tid]["transcript"], os.path.realpath(db))
         self.assertEqual(self.app._hook_record(self.tid)[1:], (os.path.realpath(db), True))
 
+    def test_status_line_mode_and_model(self):
+        """새 에이전트도 상태 줄에 권한 모드(앱이 아는 id)와 모델 이름이 나온다."""
+        want = {"copilot": ("default", None), "opencode": ("default", "Big Pickle"),
+                "cursor": ("default", "grok-4.7"), "qwen": ("default", None)}
+        for agent, (mode, model) in want.items():
+            with self.subTest(agent=agent):
+                self.use(agent)
+                self.go(agent, "안녕")
+                self.fin()
+                st = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["status"]
+                self.assertEqual((st["permission_mode"], st["model_label"]), (mode, model))
+                self.app.acp.shutdown()
+                self.app.hooks.sessions.clear()
+                self.app.acp.sessions.clear()
+                os.remove(self.log)
+
     def test_local_context_from_config(self):
         self.local_cfg(context=16384)
         self.use("opencode-local", FAKE_ACP_SIZE="32768")
@@ -679,3 +695,22 @@ class LeaseTests(MoreBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionViewUnitTests(unittest.TestCase):
+    def test_view(self):
+        v = hr.acp_session_view
+        self.assertEqual(v({"configOptions": [
+            {"id": "model", "currentValue": "sheltie-local/q", "options": [{"value": "sheltie-local/q", "name": "Local/q"}]},
+            {"id": "mode", "category": "mode", "currentValue": "plan"}]}), ("plan", "q"))
+        self.assertEqual(v({"modes": {"currentModeId": "agent"}, "models": {"currentModelId": "x[a=1]"}}),
+                         ("agent", "x[a=1]"))
+        self.assertEqual(v({}), (None, None))
+        self.assertEqual(v(None), (None, None))
+
+    def test_config_option_update(self):
+        conn = object.__new__(hr.AcpConn)
+        conn.mode, conn.model, conn.usage = "build", "Big Pickle", None
+        conn._on_update({"update": {"sessionUpdate": "config_option_update", "configOptions": [
+            {"id": "mode", "category": "mode", "currentValue": "plan"}]}})
+        self.assertEqual((conn.mode, conn.model), ("plan", "Big Pickle"))

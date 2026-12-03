@@ -71,7 +71,12 @@ def modes():
                                  "currentValue": os.environ.get("FAKE_ACP_ALLOW_ALL", "off"),
                                  "options": [{"value": "off"}, {"value": "auto"}, {"value": "on"}]}]
     elif STYLE == "opencode":
-        out["configOptions"] = [{"id": "mode", "category": "mode", "type": "select", "currentValue": "build"}]
+        out["configOptions"] = [{"id": "model", "category": "model", "type": "select", "currentValue": "opencode/big-pickle",
+                                 "options": [{"value": "opencode/big-pickle", "name": "OpenCode/Big Pickle"}]},
+                                {"id": "mode", "category": "mode", "type": "select", "currentValue": "build"}]
+    elif STYLE == "cursor":
+        out["models"] = {"currentModelId": "grok-4.7[fast=true]",
+                         "availableModels": [{"modelId": "grok-4.7[fast=true]", "name": "grok-4.7"}]}
     return out
 
 

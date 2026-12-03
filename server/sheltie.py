@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.36"
+SERVER_VERSION = "1.0.37"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -9230,6 +9230,51 @@ ACP_AGENTS = {
     "opencode-local": {"titles": {}, "adapter": None, "exe_env": None, "exe": "opencode", "args": ("acp",),
                        "drop_env": OPENCODE_DROP_ENV, "safe_modes": {}, "fail": "acp_failed"},
 }
+# 상태 줄 권한 모드: 에이전트 고유 모드 id → 앱·웹이 아는 id(default·acceptEdits·plan·read-only). 표에 없는 id는 그대로
+# 보내고, 모르는 id는 화면이 뺀다. Copilot agent·OpenCode build는 권한을 묻는 모드다(Sheltie가 묻게 맞춘다).
+_COPILOT_MODE = "https://agentclientprotocol.com/protocol/session-modes#"
+ACP_MODE_VIEW = {
+    "gemini": {"autoEdit": "acceptEdits", "auto_edit": "acceptEdits"},
+    "qwen": {"auto-edit": "acceptEdits"},
+    "copilot": {_COPILOT_MODE + "agent": "default", _COPILOT_MODE + "plan": "plan"},
+    "cursor": {"agent": "default", "ask": "read-only"},
+    "opencode": {"build": "default"},
+    "opencode-local": {"build": "default"},
+}
+
+
+def acp_session_view(res):
+    """session/new·load 응답이나 config_option_update → (권한 모드 id, 모델 표시 이름). 모르면 None.
+    모드: modes.currentModeId, 없으면 configOptions의 mode. 모델: configOptions의 model(고른 값의 이름),
+    없으면 models.currentModelId의 이름. 이름의 "제공자/" 앞부분은 뗀다(OpenCode/Big Pickle → Big Pickle)."""
+    if not isinstance(res, dict):
+        return None, None
+    opts = [o for o in (res.get("configOptions") or []) if isinstance(o, dict)] \
+        if isinstance(res.get("configOptions"), list) else []
+
+    def opt(cid):
+        o = next((o for o in opts if o.get("id") == cid or o.get("category") == cid), None)
+        if o is None:
+            return None, None
+        cur = o.get("currentValue")
+        name = next((x.get("name") for x in (o.get("options") or [])
+                     if isinstance(x, dict) and x.get("value") == cur), None)
+        return cur, name
+
+    modes = res.get("modes") if isinstance(res.get("modes"), dict) else {}
+    mode = modes.get("currentModeId") or opt("mode")[0]
+    cur, name = opt("model")
+    if cur is None:
+        models = res.get("models") if isinstance(res.get("models"), dict) else {}
+        cur = models.get("currentModelId")
+        name = next((m.get("name") for m in (models.get("availableModels") or [])
+                     if isinstance(m, dict) and m.get("modelId") == cur), None)
+    label = name if isinstance(name, str) and name.strip() else (cur if isinstance(cur, str) else None)
+    if label:
+        label = label.strip().rsplit("/", 1)[-1].strip()[:40] or None
+    return (mode if isinstance(mode, str) and 0 < len(mode) <= 128 else None), label
+
+
 # safe_config: {configId: (묻는 값, 우회 값들)}. session/new·load 응답 configOptions의 그 설정이 우회 값이거나 없으면
 # session/set_config_option으로 묻는 값으로 바꾼다(못 바꾸면 세션을 안 쓴다). Copilot allow_all은 1.0.114 load 응답에
 # off·auto·on 세 값이 있다: auto도 묻지 않고 허용하는 쪽으로 보고 끈다.
@@ -9361,6 +9406,7 @@ class AcpConn:
         self.log_path = None  # 자체 기록(own_log) 파일. None이면 적지 않는다(session/load 재생 중에도 None)
         self._llock = threading.Lock()
         self.mode = None   # 지금 권한 모드 id(session/new의 currentModeId·set_mode·current_mode_update)
+        self.model = None  # 모델 표시 이름(session/new·load 응답, config_option_update)
         self.closed = threading.Event()
         self._wlock = threading.Lock()
         self._plock = threading.Lock()
@@ -9484,8 +9530,12 @@ class AcpConn:
         u = params.get("update") if isinstance(params, dict) else None
         if isinstance(u, dict) and u.get("sessionUpdate") == "current_mode_update":
             m = u.get("currentModeId")
-            if isinstance(m, str) and 0 < len(m) <= 64:
+            if isinstance(m, str) and 0 < len(m) <= 128:
                 self.mode = m
+            return
+        if isinstance(u, dict) and u.get("sessionUpdate") == "config_option_update":
+            mode, model = acp_session_view(u)
+            self.mode, self.model = mode or self.mode, model or self.model
             return
         if not isinstance(u, dict) or u.get("sessionUpdate") != "usage_update":
             return
@@ -9684,12 +9734,19 @@ class AcpManager:
         return {"used": u["used"], "size": u["size"], "agent": agent} if u else None
 
     def mode(self, tid):
-        """살아 있는 연결의 권한 모드 id 또는 None."""
+        """살아 있는 연결의 권한 모드 id 또는 None. 에이전트 고유 id는 ACP_MODE_VIEW로 앱이 아는 id로 바꾼다."""
+        return self.live_status(tid)["mode"]
+
+    def live_status(self, tid):
+        """살아 있는 연결이 아는 {mode, model}(모르면 None)."""
         with self.lock:
             s = self.sessions.get(tid)
             conn = s.get("conn") if s else None
+            agent = s.get("agent", "agy") if s else None
         m = getattr(conn, "mode", None) if conn is not None else None
-        return m if isinstance(m, str) else None
+        model = getattr(conn, "model", None) if conn is not None else None
+        m = ACP_MODE_VIEW.get(agent, {}).get(m, m) if isinstance(m, str) else None
+        return {"mode": m, "model": model if isinstance(model, str) else None}
 
     def title(self, tid):
         """첫 글로 정한 세션 제목 또는 None."""
@@ -10017,8 +10074,9 @@ class AcpManager:
         if to:
             conn.request("session/set_mode", {"sessionId": sid, "modeId": to}, timeout=AGY_ACP_INIT_SEC)
             log.info("acp 권한 모드 %s → %s (%s)", cur, to, agent)
-        mode = to or cur
-        if isinstance(mode, str) and 0 < len(mode) <= 64:
+        seen_mode, conn.model = acp_session_view(res)
+        mode = to or cur or seen_mode
+        if isinstance(mode, str) and 0 < len(mode) <= 128:
             conn.mode = mode
         self._safe_config(agent, conn, sid, res)
 
@@ -12190,18 +12248,19 @@ class App:
         """상태 줄 {model, model_label, cache_hit, cache_hit_avg, permission_mode, effort} 또는 None.
         ACP 세션의 권한 모드는 연결이 아는 값이 기록보다 맞다. 읽기 실패가 대화 응답을 깨지 않는다."""
         try:
-            if agent not in ("agy", "claude", "codex"):
-                return None
             st = None
             if path and agent == "claude":
                 st = claude_status(path)
             elif path and agent == "codex":
                 st = codex_status(path)
-            live = self.acp.mode(tid)
-            if live:
+            live = self.acp.live_status(tid)  # ACP 세션(새 에이전트 포함): 연결이 아는 모드·모델
+            if live["mode"] or live["model"]:
                 st = st or {"model": None, "model_label": None, "cache_hit": None, "cache_hit_avg": None,
                             "permission_mode": None, "effort": None}
-                st["permission_mode"] = live
+                if live["mode"]:
+                    st["permission_mode"] = live["mode"]
+                if live["model"] and not st.get("model_label"):
+                    st["model_label"] = live["model"]
             return st
         except Exception:  # noqa: BLE001
             log.debug("상태 줄 읽기 실패 %s", tid, exc_info=True)
