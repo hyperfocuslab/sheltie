@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sheltie 설치기(macOS). 사용: sh install.sh [--dry-run] [--uninstall] [--no-hooks] [--no-hc] [--no-auto-update] [--no-wrap-claude] [--update]
+# Sheltie 설치기(macOS). 사용: sh install.sh [--dry-run] [--uninstall] [--no-hooks] [--with-hc] [--no-auto-update] [--no-wrap-claude] [--update]
 #   --no-wrap-claude: 셸 설정(~/.zshrc, 있으면 ~/.bashrc·~/.bash_profile)에 `claude`를 `sheltie run claude`로 감싸는 셸 함수를 넣지 않는다.
 #   기본은 터미널에서 묻고(Y), 터미널이 없으면 넣는다. 끄면 설정 wrap_claude: false로 남아 다시 설치해도 묻지도 넣지도 않는다(설정에서 지우면 다시 묻는다).
 #   함수는 `# >>> sheltie: claude >>>` ~ `# <<< sheltie: claude <<<` 사이에만 있고 해제(--uninstall) 때 지운다. 심볼릭 링크인 rc 파일은 건드리지 않는다.
@@ -9,9 +9,11 @@
 #   tailscale·QR·hc 설치를 건너뛰고, 훅을 다시 등록하고, 서비스를 다시 시작한다. SHELTIE_UPDATE_WAIT초(기본 120) 안에
 #   새 버전이 /api/health에 답하지 않으면 sheltie.py.prev로 되돌린다. 결과는 설정 폴더 update_status.json에 남긴다.
 #   SHELTIE_LABEL(launchd 레이블, 기본 com.hyperfocuslab.sheltie): 시험용. 실제 서비스와 겹치지 않게 다른 이름으로 돌린다.
-#   --no-hooks: Claude Code·Codex·Qwen Code 훅과 OpenCode 플러그인 등록(해제)을 건너뜀. hc(herdr-core)가 없어도 설치는 계속한다(공식 훅으로만 동작).
-#   --no-hc: hc(herdr-core)가 없어도 자동 설치하지 않는다(SHELTIE_NO_HC=1과 같다). 없으면 고정 버전(HC_PIN_VERSION) 파일을 받아
-#   이 파일에 박힌 SHA256으로 검증한 뒤 ~/.local/bin에 설치한다. 실패해도 설치는 계속한다. 해제는 herdr-core를 지우지 않는다.
+#   --no-hooks: Claude Code·Codex·Qwen Code 훅과 OpenCode 플러그인 등록(해제)을 건너뜀.
+#   herdr-core(hc)는 선택이다. 없어도 훅·승인·대화 보기와 Claude Code·Codex·Antigravity 새 세션(ACP)이 된다. 터미널 화면 보기,
+#   그 밖의 에이전트 새 세션, sheltie run은 hc가 필요하다. 이미 있는 hc는 찾아 쓰고, 해제는 herdr-core를 지우지 않는다.
+#   --with-hc(SHELTIE_WITH_HC=1과 같다): hc가 없으면 고정 버전(HC_PIN_VERSION) 파일을 받아 이 파일에 박힌 SHA256으로
+#   검증한 뒤 ~/.local/bin에 설치한다. 실패해도 설치는 계속한다. --no-hc·SHELTIE_NO_HC=1은 예전 옵션이라 받기만 한다(--with-hc보다 우선).
 #   원래 주소(HC_BASE_URL)에서 못 받거나 해시가 다르면 우리 미러(HC_MIRROR_URL)에서 같은 파일을 같은 해시로 받는다.
 #   시험용 환경변수 SHELTIE_HC_URL(받을 파일: https URL 또는 로컬 경로, http 거부. 주면 미러로 넘어가지 않는다), SHELTIE_HC_SHA256(기대 해시 덮어쓰기)
 #   `sheltie` 명령: ~/.local/bin/sheltie 를 만든다(예: sheltie run gemini). 표시 없는 같은 이름 파일은 건드리지 않는다.
@@ -60,6 +62,7 @@ DRY=0
 MODE=install
 NOHOOKS=0
 NOHC=0
+WITHHC=0
 NOAUTO=0
 NOWRAP=0
 PYTHON=""
@@ -74,13 +77,16 @@ for a in "$@"; do
     --uninstall) MODE=uninstall ;;
     --no-hooks) NOHOOKS=1 ;;
     --no-hc) NOHC=1 ;;
+    --with-hc) WITHHC=1 ;;
     --no-auto-update) NOAUTO=1 ;;
     --no-wrap-claude) NOWRAP=1 ;;
     --update) MODE=update ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
-    *) echo "알 수 없는 옵션: $a (--dry-run, --uninstall, --no-hooks, --no-hc, --no-auto-update, --no-wrap-claude, --update)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    *) echo "알 수 없는 옵션: $a (--dry-run, --uninstall, --no-hooks, --with-hc, --no-auto-update, --no-wrap-claude, --update)" >&2; exit 2 ;;
   esac
 done
+[ "${SHELTIE_WITH_HC:-}" != 1 ] || WITHHC=1
+[ "${SHELTIE_NO_HC:-}" != 1 ] || NOHC=1
 
 say() { printf '%s\n' "$*"; }
 die() { code=$1; shift; printf '%s\n' "$*" >&2; exit "$code"; }
@@ -837,10 +843,12 @@ sys.exit(rc)
 }
 # 감쌀지 정한다: --no-wrap-claude → 아니오(설정에 남김), 설정 wrap_claude가 false → 아니오, 터미널이 있으면 묻고(기본 Y), 없으면 예.
 # curl | sh에서는 stdin이 파이프라 /dev/tty에서 읽는다. dry-run은 묻지 않고 예로 본다.
-wrap_decide() { # 결과는 WRAP(1/0)과 WRAP_SAVE(1이면 설정에 false를 남긴다)
+wrap_decide() { # 결과는 WRAP(1/0/2)과 WRAP_SAVE(1이면 설정에 false를 남긴다). 2는 hc가 없어 묻지도 바꾸지도 않는다
   WRAP=1; WRAP_SAVE=0
   if [ "$NOWRAP" = 1 ]; then WRAP=0; WRAP_SAVE=1; return 0; fi
   if [ "$(config_value wrap_claude)" = false ]; then WRAP=0; return 0; fi
+  # sheltie run은 hc 위에서만 돈다: hc가 없으면 함수가 원래 claude로 넘기기만 하니 묻지 않는다(있던 블록은 그대로)
+  if [ -z "${HC:-}" ]; then WRAP=2; return 0; fi
   [ "$DRY" != 1 ] || return 0
   if ( : </dev/tty ) 2>/dev/null; then
     printf 'claude를 Sheltie로 감쌀까요? 폰에서 글 보내기·화면 보기까지 됩니다 [Y/n] ' >/dev/tty
@@ -866,6 +874,7 @@ os.replace(tmp, p)
 }
 wrap_main() { # 설치 단계: 정하고, 넣거나 지운다
   wrap_decide
+  [ "$WRAP" != 2 ] || return 0
   if [ "$WRAP" = 1 ]; then
     wrap_rc install "$PYTHON"
     WRAP_DONE=1
@@ -1186,7 +1195,7 @@ find_hc() {
 }
 find_hc
 
-# hc가 없으면 고정 버전 herdr-core를 받아 SHA256을 확인하고 직접 깐다. 실패해도 설치는 계속한다(훅은 hc 없이 된다). 코어는 띄우지 않는다.
+# --with-hc이고 hc가 없으면 고정 버전 herdr-core를 받아 SHA256을 확인하고 직접 깐다. 실패해도 설치는 계속한다(hc는 선택). 코어는 띄우지 않는다.
 hc_fail() { say "herdr-core 자동 설치를 못 했다($1)."; }
 hc_sha256() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
 # 임시 폴더 $1 안에 받고 해시를 확인한다. 실패하면 이유를 _hreason에 두고 1로 돌아온다(알리기는 부른 쪽이 한다).
@@ -1227,7 +1236,8 @@ hc_unpack_install() {
   return 0
 }
 install_hc() {
-  if [ "$NOHC" = 1 ] || [ "${SHELTIE_NO_HC:-}" = 1 ]; then say "(herdr-core 자동 설치 건너뜀)"; return 0; fi
+  [ "$WITHHC" = 1 ] || return 0  # 기본: 받지 않는다
+  if [ "$NOHC" = 1 ]; then say "(--no-hc: herdr-core 설치 건너뜀)"; return 0; fi
   [ -z "${SHELTIE_HC:-}" ] || return 0
   case "$(uname -m)" in
     arm64|aarch64) _htarget=macos-aarch64; _hpin=$HC_SHA_MACOS_AARCH64 ;;
@@ -1280,7 +1290,6 @@ old_check_link
 
 # tailscale 점검을 통과한 뒤에만 hc를 깐다(점검에서 죽을 설치에 hc만 남기지 않는다).
 if [ "$HC_TRY" = 1 ]; then install_hc; fi
-[ -n "$HC" ] || say "herdr-core 없이 설치한다: 공식 훅으로만 동작, herdr 터미널 기능은 꺼짐 (hc를 쓰려면 SHELTIE_HC=<경로>)"
 
 # ---- 2. 서버 파일
 SRC=${SHELTIE_SRC:-}
@@ -1482,4 +1491,8 @@ if [ "$NOHOOKS" != 1 ]; then
 fi
 if [ "$WRAP_DONE" = 1 ] && [ "$DRY" != 1 ]; then
   say "claude 셸 함수는 새 터미널부터 적용된다(지금 터미널은 source ~/.zshrc). 원래 claude로 띄우려면 command claude 또는 SHELTIE_NO_WRAP=1 claude."
+fi
+if [ -z "$HC" ]; then
+  say "herdr-core 없이 설치했다. 승인·질문 답, 대화 보기, 폰에서 Claude Code·Codex·Antigravity 새 세션은 그대로 된다."
+  say "터미널 화면 보기, 그 밖의 에이전트 새 세션, sheltie run은 herdr-core가 필요하다: 설치기를 --with-hc로 다시 실행(curl … | sh -s -- --with-hc)."
 fi

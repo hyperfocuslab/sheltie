@@ -349,7 +349,7 @@ class InstallPs1Test(unittest.TestCase):
     def test_no_hc(self):
         r = self.run_install(SHELTIE_HC="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertEqual(read_json(self.cfg_path())["hc_path"], "")
         self.assertTrue(any(x.startswith("schtasks /Create") for x in self.calls()))
 
@@ -632,55 +632,80 @@ class InstallPs1Test(unittest.TestCase):
         self.assertFalse(os.path.exists(self.server_path()))
         self.assertFalse(any(x.startswith("schtasks") for x in self.calls()))
 
-    # ---- herdr-core 자동 설치(고정 버전 zip + SHA256 검증). --version에 답하는 진짜 exe는 시험에서 못 만들어 성공 경로는 뺐다.
+    # ---- herdr-core 설치(-WithHc일 때만: 고정 버전 zip + SHA256 검증). --version에 답하는 진짜 exe는 시험에서 못 만들어 성공 경로는 뺐다.
     def hc_core_exe(self):
         return os.path.join(self.local, "Programs", "herdr-core", "herdr-core.exe")
 
     def test_hc_checksum_mismatch_installs_nothing_and_continues(self):
-        r = self.run_install(SHELTIE_HC="", SHELTIE_HC_SHA256="0" * 64)
+        r = self.run_install("-WithHc", SHELTIE_HC="", SHELTIE_HC_SHA256="0" * 64)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("체크섬", r.stdout)
         self.assertIn("자동 설치를 못 했다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertFalse(os.path.exists(self.hc_core_exe()))
         self.assertEqual(read_json(self.cfg_path())["hc_path"], "")
         self.assertTrue(any(x.startswith("schtasks /Create") for x in self.calls()))
 
     def test_hc_download_missing_local_file_continues(self):
-        r = self.run_install(SHELTIE_HC="", SHELTIE_HC_URL=os.path.join(self.tmp, "nope.zip"))
+        r = self.run_install("-WithHc", SHELTIE_HC="", SHELTIE_HC_URL=os.path.join(self.tmp, "nope.zip"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("파일이 없다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
     def test_hc_zip_that_does_not_run_is_not_installed(self):
-        r = self.run_install(SHELTIE_HC="")  # 해시는 맞지만 herdr-core.exe가 가짜라 --version이 안 돈다
+        r = self.run_install("-WithHc", SHELTIE_HC="")  # 해시는 맞지만 herdr-core.exe가 가짜라 --version이 안 돈다
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("자동 설치를 못 했다", r.stdout)
         self.assertFalse(os.path.exists(self.hc_core_exe()))
         self.assertEqual(read_json(self.cfg_path())["hc_path"], "")
 
     def test_hc_arm_skips_download(self):
-        r = self.run_install(SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
+        r = self.run_install("-WithHc", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
                              PROCESSOR_ARCHITEW6432="ARM64")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("이 CPU용 빌드가 없다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
     def test_hc_http_source_rejected_install_continues(self):
-        r = self.run_install(SHELTIE_HC="", SHELTIE_HC_URL="http://example.invalid/hc.zip")
+        r = self.run_install("-WithHc", SHELTIE_HC="", SHELTIE_HC_URL="http://example.invalid/hc.zip")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("https로만", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
-    def test_no_hc_switch_and_env_skip_download(self):
-        for args, extra in (((), {"SHELTIE_NO_HC": "1"}), (("-NoHc",), {})):
+    def test_default_does_not_download_hc(self):
+        for args in ((), ("-NoHc",)):  # -NoHc는 예전 옵션: 받기만 하고 같은 결과
+            r = self.run_install(*args, SHELTIE_HC="")  # 받을 zip(SHELTIE_HC_URL)이 있어도 받지 않는다
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("체크섬", r.stdout)
+            self.assertNotIn("herdr-core 0.1.21 설치", r.stdout)
+            self.assertNotIn("자동 설치를 못 했다", r.stdout)
+            self.assertIn("herdr-core 없이 설치했다", r.stdout)
+            self.assertIn("-WithHc", r.stdout)
+            self.assertIn("sheltie run", r.stdout)
+            self.assertFalse(os.path.exists(self.hc_core_exe()))
+            self.assertEqual(read_json(self.cfg_path())["hc_path"], "")
+
+    def test_default_dry_run_shows_no_hc_download(self):
+        r = self.run_install("-DryRun", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
+                             PROCESSOR_ARCHITEW6432="AMD64")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("herdr-core 0.1.21 설치", r.stdout)
+        self.assertNotIn("미러", r.stdout)
+
+    def test_with_hc_env_tries_download(self):
+        r = self.run_install(SHELTIE_HC="", SHELTIE_WITH_HC="1", SHELTIE_HC_SHA256="0" * 64)  # irm | iex 용
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("체크섬", r.stdout)
+
+    def test_no_hc_switch_and_env_win_over_with_hc(self):
+        for args, extra in ((("-WithHc",), {"SHELTIE_NO_HC": "1"}), (("-WithHc", "-NoHc"), {})):
             r = self.run_install(*args, SHELTIE_HC="", **extra)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertNotIn("체크섬", r.stdout)
-            self.assertIn("herdr-core 없이 설치한다", r.stdout)
+            self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
     def test_hc_default_source_is_pinned_url_in_dry_run(self):
-        r = self.run_install("-DryRun", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
+        r = self.run_install("-WithHc", "-DryRun", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
                              PROCESSOR_ARCHITEW6432="AMD64")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("+ herdr-core 0.1.21 설치(https://releases.herdr.dev/core/0.1.21/herdr-core-windows-x86_64.zip)",
@@ -688,29 +713,29 @@ class InstallPs1Test(unittest.TestCase):
 
     def test_hc_dry_run_shows_mirror_only_for_pinned_source(self):
         # 실제 받기(Invoke-WebRequest)는 시험에서 가짜로 못 바꿔 네트워크로 나가지 않게 미러 경로는 dry-run으로만 본다.
-        r = self.run_install("-DryRun", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
+        r = self.run_install("-WithHc", "-DryRun", SHELTIE_HC="", SHELTIE_HC_URL=None, SHELTIE_HC_SHA256=None,
                              PROCESSOR_ARCHITEW6432="AMD64")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("+   실패하면 미러에서 받기(https://github.com/hyperfocuslab/sheltie/releases/download/hc-0.1.21/"
                       "herdr-core-windows-x86_64.zip)", r.stdout)
-        r = self.run_install("-DryRun", SHELTIE_HC="")
+        r = self.run_install("-WithHc", "-DryRun", SHELTIE_HC="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("미러", r.stdout)
 
     def test_hc_override_local_file_failure_has_no_mirror(self):
-        r = self.run_install(SHELTIE_HC="", SHELTIE_HC_SHA256="0" * 64)
+        r = self.run_install("-WithHc", SHELTIE_HC="", SHELTIE_HC_SHA256="0" * 64)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("체크섬", r.stdout)
         self.assertNotIn("미러", r.stdout)
 
     def test_hc_dry_run_downloads_nothing(self):
-        r = self.run_install("-DryRun", SHELTIE_HC="")
+        r = self.run_install("-WithHc", "-DryRun", SHELTIE_HC="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("+ herdr-core 0.1.21 설치(%s)" % self.hc_zip, r.stdout)
         self.assertFalse(os.path.exists(self.hc_core_exe()))
 
     def test_hc_present_does_not_download(self):
-        r = self.run_install(SHELTIE_HC_SHA256="0" * 64)  # SHELTIE_HC=self.hc가 기본
+        r = self.run_install("-WithHc", SHELTIE_HC_SHA256="0" * 64)  # SHELTIE_HC=self.hc가 기본
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("체크섬", r.stdout)
         self.assertEqual(read_json(self.cfg_path())["hc_path"], self.hc)
@@ -719,14 +744,14 @@ class InstallPs1Test(unittest.TestCase):
         d = os.path.join(self.local, "Programs", "herdr-core")
         os.makedirs(d)
         open(self.hc_core_exe(), "w").write("mine")
-        r = self.run_install(SHELTIE_HC="")
+        r = self.run_install("-WithHc", SHELTIE_HC="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(read(self.hc_core_exe()), "mine")
         self.assertEqual(read_json(self.cfg_path())["hc_path"], self.hc_core_exe())
         self.assertNotIn("체크섬", r.stdout)
 
     def test_hc_not_installed_when_tailscale_check_fails(self):
-        r = self.run_install(SHELTIE_HC="", TS_STATE="NeedsLogin")
+        r = self.run_install("-WithHc", SHELTIE_HC="", TS_STATE="NeedsLogin")
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("체크섬", r.stdout)
 
@@ -734,7 +759,7 @@ class InstallPs1Test(unittest.TestCase):
         d = os.path.join(self.local, "Programs", "herdr-core")
         os.makedirs(d)
         open(self.hc_core_exe(), "w").write("mine")
-        self.assertEqual(self.run_install(SHELTIE_HC="").returncode, 0)
+        self.assertEqual(self.run_install("-WithHc", SHELTIE_HC="").returncode, 0)
         self.assertEqual(self.run_install("-Uninstall", SHELTIE_HC="").returncode, 0)
         self.assertTrue(os.path.exists(self.hc_core_exe()))
 
@@ -1390,6 +1415,16 @@ class InstallPs1WrapClaudeTest(InstallPs1Test):
     def count(self, text):
         return text.count(WRAP_BEGIN), text.count(WRAP_END)
 
+    def test_no_hc_does_not_add_or_remove_block(self):
+        r = self.run_install(SHELTIE_HC="")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.p5()))
+        old = ("a=1\r\n" + WRAP_BEGIN + "\r\nfunction claude { 'OLD' }\r\n" + WRAP_END + "\r\n").encode()
+        self.wb(self.p5(), old)
+        self.assertEqual(self.run_install(SHELTIE_HC="").returncode, 0)
+        self.assertEqual(self.rb(self.p5()), old)
+        self.assertNotIn("wrap_claude", read_json(self.cfg_path()))
+
     def test_install_creates_5_1_profile_with_bom_and_ascii_block(self):
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -1718,7 +1753,9 @@ class InstallPs1StaticTest(unittest.TestCase):
 
     def test_hc_installer_and_command_options_documented(self):
         t = read(INSTALL)
-        for want in ("-NoHc", "SHELTIE_NO_HC", "SHELTIE_HC_URL", "SHELTIE_HC_SHA256", "HC_PIN_VERSION",
+        self.assertIn("-WithHc", messages()["help6"])
+        self.assertIn("-WithHc", messages()["no_hc_done2"])
+        for want in ("-WithHc", "SHELTIE_WITH_HC", "-NoHc", "SHELTIE_NO_HC", "SHELTIE_HC_URL", "SHELTIE_HC_SHA256", "HC_PIN_VERSION",
                      "SHELTIE_ENV_KEY", "DoNotExpandEnvironmentNames", "rem sheltie-command"):
             self.assertIn(want, t, want)
         self.assertIn("-NoHc", messages()["help6"])

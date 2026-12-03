@@ -151,7 +151,7 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertTrue(os.path.exists(self.plist()))
         cfg = read_json(os.path.join(self.home, ".config/sheltie/config.json"))
         self.assertEqual(cfg["hc_path"], "")
@@ -378,7 +378,7 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(any("manifest.json" in x for x in self.calls()))  # 시험용 SHELTIE_SRC는 그대로 받는다
 
 
-    # ---- herdr-core 자동 설치(고정 버전 받기 + SHA256 검증)
+    # ---- herdr-core 설치(--with-hc일 때만: 고정 버전 받기 + SHA256 검증)
     def hc_tarball(self, version_out="hc 0.1.21", name="hc.tar.gz"):
         """안에 herdr-core 셸 스크립트가 든 가짜 tar.gz. (경로, sha256)를 돌려준다."""
         import hashlib
@@ -401,7 +401,7 @@ class InstallTest(unittest.TestCase):
     def test_hc_auto_install_from_local_tarball(self):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         core = self.local_bin("herdr-core")
         self.assertEqual(stat.S_IMODE(os.stat(core).st_mode), 0o755)
@@ -417,11 +417,11 @@ class InstallTest(unittest.TestCase):
     def test_hc_checksum_mismatch_installs_nothing_and_continues(self):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256="0" * 64)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256="0" * 64)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("체크섬", r.stdout)
         self.assertIn("자동 설치를 못 했다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
         self.assertFalse(os.path.lexists(self.local_bin("hc")))
         cfg = read_json(os.path.join(self.home, ".config/sheltie/config.json"))
@@ -430,10 +430,10 @@ class InstallTest(unittest.TestCase):
 
     def test_hc_download_missing_local_file_continues(self):
         os.remove(os.path.join(self.bin, "hc"))
-        r = self.run_install(SHELTIE_HC_URL=os.path.join(self.tmp, "nope.tar.gz"), SHELTIE_HC_SHA256="0" * 64)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=os.path.join(self.tmp, "nope.tar.gz"), SHELTIE_HC_SHA256="0" * 64)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("파일이 없다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
     def test_hc_binary_that_does_not_run_is_not_installed(self):
         os.remove(os.path.join(self.bin, "hc"))
@@ -449,7 +449,7 @@ class InstallTest(unittest.TestCase):
             ti.mode = 0o755
             t.addfile(ti, io.BytesIO(body))
         sha = hashlib.sha256(open(tar, "rb").read()).hexdigest()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("실행되지 않는다", r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
@@ -457,7 +457,7 @@ class InstallTest(unittest.TestCase):
     def test_hc_default_source_is_pinned_url_and_failure_continues(self):
         os.remove(os.path.join(self.bin, "hc"))
         self.fake("curl", 'case "$*" in *herdr*) exit 22;; esac; exit 0')
-        r = self.run_install()
+        r = self.run_install("--with-hc")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         arch = subprocess.run(["uname", "-m"], capture_output=True, text=True).stdout.strip()
         target = {"arm64": "macos-aarch64", "aarch64": "macos-aarch64", "x86_64": "macos-x86_64"}[arch]
@@ -466,7 +466,7 @@ class InstallTest(unittest.TestCase):
         self.assertTrue(any(url in x and "--proto =https" in x and "--tlsv1.2" in x for x in curl), curl)
         self.assertNotIn("install.sh", " ".join(curl))
         self.assertIn("받지 못했다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertTrue(os.path.exists(self.plist()))
 
     def test_hc_pinned_checksums_in_installer(self):
@@ -480,31 +480,77 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         self.fake("uname", 'if [ "$1" = -m ]; then echo riscv64; else echo Darwin; fi')
         self.fake("curl", 'case "$*" in *herdr*) exit 22;; esac; exit 0')
-        r = self.run_install()
+        r = self.run_install("--with-hc")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse(any(x.startswith("curl") and "herdr" in x for x in self.calls()))
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
 
     def test_hc_http_source_rejected_install_continues(self):
         os.remove(os.path.join(self.bin, "hc"))
-        r = self.run_install(SHELTIE_HC_URL="http://example.invalid/hc.tar.gz", SHELTIE_HC_SHA256="0" * 64)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL="http://example.invalid/hc.tar.gz", SHELTIE_HC_SHA256="0" * 64)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("https로만", r.stdout)
         self.assertFalse(any(x.startswith("curl") and "example.invalid" in x for x in self.calls()))
 
-    def test_no_hc_option_and_env_skip_download(self):
+    def test_default_does_not_download_hc(self):
+        """기본은 herdr-core를 받지 않는다(받을 파일이 있어도). 끝에 hc 없이 되는 것과 --with-hc 안내."""
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        for args, extra in (((), {"SHELTIE_NO_HC": "1"}), (("--no-hc",), {})):
+        for args in ((), ("--no-hc",)):  # --no-hc는 예전 옵션: 받기만 하고 같은 결과
+            r = self.run_install(*args, SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
+            self.assertFalse(os.path.lexists(self.local_bin("hc")))
+            self.assertNotIn("herdr-core 0.1.21 을 설치한다", r.stdout)
+            self.assertIn("herdr-core 없이 설치했다", r.stdout)
+            self.assertIn("--with-hc", r.stdout)
+            self.assertIn("sheltie run", r.stdout)
+            cfg = read_json(os.path.join(self.home, ".config/sheltie/config.json"))
+            self.assertEqual(cfg["hc_path"], "")
+
+    def test_default_never_contacts_hc_hosts(self):
+        os.remove(os.path.join(self.bin, "hc"))
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(any(x.startswith("curl") and "herdr" in x for x in self.calls()), self.calls())
+        r = self.run_install("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("herdr-core 0.1.21 설치", r.stdout)
+        self.assertNotIn("미러", r.stdout)
+
+    def test_with_hc_env_installs(self):
+        os.remove(os.path.join(self.bin, "hc"))
+        tar, sha = self.hc_tarball()
+        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha, SHELTIE_WITH_HC="1")  # curl | sh 용
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertTrue(os.path.exists(self.local_bin("herdr-core")))
+        self.assertNotIn("herdr-core 없이 설치했다", r.stdout)
+
+    def test_no_hc_option_and_env_win_over_with_hc(self):
+        os.remove(os.path.join(self.bin, "hc"))
+        tar, sha = self.hc_tarball()
+        for args, extra in ((("--with-hc",), {"SHELTIE_NO_HC": "1"}), (("--with-hc", "--no-hc"), {})):
             r = self.run_install(*args, SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha, **extra)
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
-            self.assertIn("herdr-core 없이 설치한다", r.stdout)
+            self.assertIn("herdr-core 없이 설치했다", r.stdout)
+
+    def test_with_hc_unknown_option_message_lists_it(self):
+        r = self.run_install("--bogus")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--with-hc", r.stderr)
+
+    def test_help_mentions_with_hc(self):
+        r = self.run_install("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--with-hc", r.stdout)
+        self.assertIn("set -eu", read(INSTALL))
+        self.assertNotIn("set -eu", r.stdout)  # 머리 주석만 찍는다
 
     def test_hc_dry_run_downloads_nothing(self):
         os.remove(os.path.join(self.bin, "hc"))
         self.fake("curl", 'case "$*" in *herdr*) exit 22;; esac; exit 0')
-        r = self.run_install("--dry-run")
+        r = self.run_install("--with-hc", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertRegex(r.stdout, r"\+ herdr-core 0\.1\.21 설치\(https://releases\.herdr\.dev/core/0\.1\.21/herdr-core-macos-(aarch64|x86_64)\.tar\.gz\)")
         self.assertFalse(any(x.startswith("curl") for x in self.calls()))
@@ -513,7 +559,7 @@ class InstallTest(unittest.TestCase):
     def test_hc_dry_run_shows_override_url(self):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        r = self.run_install("--dry-run", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        r = self.run_install("--with-hc", "--dry-run", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         self.assertIn("+ herdr-core 0.1.21 설치(%s)" % tar, r.stdout)
         self.assertFalse(os.path.exists(self.local_bin()))
 
@@ -550,7 +596,7 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
         self.fake("curl", self.FAKE_CURL_HC)
-        r = self.run_install(SHELTIE_HC_SHA256=sha, HC_MIRROR_TAR=tar)
+        r = self.run_install("--with-hc", SHELTIE_HC_SHA256=sha, HC_MIRROR_TAR=tar)
         self.assert_hc_installed(r)
         primary, mirror = self.hc_urls()
         self.assertEqual(self.hc_curl_urls(), [primary, mirror])
@@ -562,7 +608,7 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
         self.fake("curl", self.FAKE_CURL_HC)
-        r = self.run_install(SHELTIE_HC_SHA256=sha, HC_MIRROR_TAR=tar, HC_PRIMARY="bad")
+        r = self.run_install("--with-hc", SHELTIE_HC_SHA256=sha, HC_MIRROR_TAR=tar, HC_PRIMARY="bad")
         self.assert_hc_installed(r)
         self.assertEqual(self.hc_curl_urls(), list(self.hc_urls()))
         self.assertIn("체크섬", r.stdout)
@@ -571,23 +617,23 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
         self.fake("curl", self.FAKE_CURL_HC)
-        r = self.run_install(SHELTIE_HC_SHA256="0" * 64, HC_MIRROR_TAR=tar)
+        r = self.run_install("--with-hc", SHELTIE_HC_SHA256="0" * 64, HC_MIRROR_TAR=tar)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.hc_curl_urls(), list(self.hc_urls()))
         self.assertIn("체크섬", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
 
     def test_hc_primary_and_mirror_fail_install_continues(self):
         os.remove(os.path.join(self.bin, "hc"))
         self.fake("curl", self.FAKE_CURL_HC)
-        r = self.run_install()
+        r = self.run_install("--with-hc")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         primary, mirror = self.hc_urls()
         self.assertEqual(self.hc_curl_urls(), [primary, mirror])
         self.assertIn("받지 못했다: %s" % mirror, r.stdout)
         self.assertIn("자동 설치를 못 했다", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
         cfg = read_json(os.path.join(self.home, ".config/sheltie/config.json"))
         self.assertEqual(cfg["hc_path"], "")
@@ -597,26 +643,26 @@ class InstallTest(unittest.TestCase):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
         self.fake("curl", self.FAKE_CURL_HC)
-        r = self.run_install(SHELTIE_HC_URL="https://releases.herdr.dev/core/0.1.21/x.tar.gz",
+        r = self.run_install("--with-hc", SHELTIE_HC_URL="https://releases.herdr.dev/core/0.1.21/x.tar.gz",
                              SHELTIE_HC_SHA256=sha, HC_MIRROR_TAR=tar)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.hc_curl_urls(), ["https://releases.herdr.dev/core/0.1.21/x.tar.gz"])
         self.assertNotIn("미러", r.stdout)
-        self.assertIn("herdr-core 없이 설치한다", r.stdout)
+        self.assertIn("herdr-core 없이 설치했다", r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
 
     def test_hc_dry_run_shows_mirror(self):
         os.remove(os.path.join(self.bin, "hc"))
-        r = self.run_install("--dry-run")
+        r = self.run_install("--with-hc", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("+   실패하면 미러에서 받기(%s)" % self.hc_urls()[1], r.stdout)
         tar, sha = self.hc_tarball()
-        r = self.run_install("--dry-run", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        r = self.run_install("--with-hc", "--dry-run", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         self.assertNotIn("미러", r.stdout)
 
     def test_hc_present_does_not_download(self):
         tar, sha = self.hc_tarball()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)  # PATH에 가짜 hc가 있다
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)  # PATH에 가짜 hc가 있다
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
         cfg = read_json(os.path.join(self.home, ".config/sheltie/config.json"))
@@ -630,7 +676,7 @@ class InstallTest(unittest.TestCase):
             f.write("#!/bin/sh\necho mine\n")
         os.chmod(core, 0o755)
         tar, sha = self.hc_tarball()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(read(core), "#!/bin/sh\necho mine\n")
         self.assertFalse(os.path.lexists(self.local_bin("hc")))
@@ -641,14 +687,14 @@ class InstallTest(unittest.TestCase):
     def test_hc_not_installed_when_tailscale_check_fails(self):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        r = self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha, TS_STATE="NeedsLogin")
+        r = self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha, TS_STATE="NeedsLogin")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(self.local_bin("herdr-core")))
 
     def test_uninstall_keeps_herdr_core(self):
         os.remove(os.path.join(self.bin, "hc"))
         tar, sha = self.hc_tarball()
-        self.run_install(SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
+        self.run_install("--with-hc", SHELTIE_HC_URL=tar, SHELTIE_HC_SHA256=sha)
         core = self.local_bin("herdr-core")
         self.assertTrue(os.path.exists(core))
         self.assertEqual(self.run_install("--uninstall").returncode, 0)
@@ -2048,6 +2094,22 @@ class InstallWrapClaudeTest(InstallTest):
         self.assertFalse(os.path.exists(self.rc(".bashrc")))  # 없던 bash 파일은 만들지 않는다
         self.assertFalse(os.path.exists(self.rc(".bash_profile")))
         self.assertNotIn("wrap_claude", read_json(os.path.join(self.home, ".config/sheltie/config.json")))
+
+    def test_no_hc_does_not_add_or_remove_block(self):
+        """hc가 없으면 sheltie run이 안 되니 함수를 넣지 않고(묻지도 않고), 이미 있던 블록은 그대로 둔다."""
+        os.remove(os.path.join(self.bin, "hc"))
+        r = self.run_install()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.rc()))
+        self.assertNotIn("새 터미널부터", r.stdout)
+        self.assertNotIn("wrap_claude", read_json(os.path.join(self.home, ".config/sheltie/config.json")))
+        old = "a=1\n" + WRAP_BEGIN + "\nclaude() { echo OLD; }\n" + WRAP_END + "\n"
+        with open(self.rc(), "w") as f:
+            f.write(old)
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertEqual(read(self.rc()), old)
+        self.assertEqual(self.run_install("--uninstall").returncode, 0)  # 해제는 hc와 상관없이 지운다
+        self.assertEqual(self.block_in(read(self.rc())), (0, 0))
 
     def test_install_keeps_existing_content_and_mode(self):
         orig = "export A=1\nalias x='echo \"hi\"'\n# 한글 주석\nlast line without newline"

@@ -11545,7 +11545,13 @@ class App:
         warm_subscriptions()  # 캐시가 비었거나 낡았으면 뒤에서 채운다: 다음 catalog부터 한도가 보인다
         roles = self.roles.get()
         agents = self.agent_catalog.entries()
+        hc = self._hc_available()
         for a in agents:
+            # hc 없는 설치: ACP로 못 여는 에이전트는 시작할 수 없다. 옛 앱은 installed만 보고 숨기고, 새 앱은 needs_hc로
+            # "herdr-core가 필요하다"를 보일 수 있다(실행 파일은 있는데 hc가 없을 때만 true).
+            a["needs_hc"] = bool(not hc and a["id"] not in ACP_AGENTS and a["installed"])
+            if a["needs_hc"]:
+                a["installed"] = False
             a["limit"] = agent_limit(a["id"], subs)
         order = [roles[r] for r in AGENT_ROLES if roles.get(r)] + ["claude", "codex", "agy"]
         ok = {a["id"]: a["installed"] and a["prompt"] and not (a["limit"] or {}).get("exhausted") for a in agents}
@@ -14440,6 +14446,7 @@ def cmd_hook_wait(args, stdin=None, stderr=None, env=None, timeout=HOOK_CLIENT_T
 HC_INSTALL_HINT = ("설치: curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
                    if not IS_WINDOWS else
                    '설치: powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"')
+HC_WITH_OPTION = "-WithHc" if IS_WINDOWS else "--with-hc"  # 설치기에서 herdr-core를 같이 까는 옵션
 RUN_USAGE = "사용법: sheltie run [--name 이름] <에이전트> [에이전트 인자…]   (분리: ctrl+\\, 다시 붙기: hc attach <이름>)"
 # 터미널 정체를 알리는 변수: hc가 자기 값(xterm-256color 등)을 쓰게 넘기지 않는다. HC_*는 코어가 새로 준다.
 RUN_ENV_DROP = {"TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TERMINFO", "COLORTERM",
@@ -14530,8 +14537,8 @@ def cmd_run(args, runner=None, attach=None, env=None, cwd=None, hc_path="config"
             cfg = {}
         hc_path = run_hc_path(cfg, env)
     if not hc_path or not os.path.isfile(hc_path) or not os.access(hc_path, os.X_OK):
-        print("hc(herdr-core)가 없다. sheltie run은 herdr-core 터미널 위에서 에이전트를 띄운다.", file=err)
-        print("Sheltie 설치기를 다시 돌리면 같이 설치된다. " + HC_INSTALL_HINT, file=err)
+        print("sheltie run은 herdr-core(hc)가 필요하다. herdr-core 터미널 위에서 에이전트를 띄운다.", file=err)
+        print("Sheltie 설치기를 %s로 다시 돌리면 같이 설치된다. 또는 %s" % (HC_WITH_OPTION, HC_INSTALL_HINT), file=err)
         return 1
     cwd = cwd or os.getcwd()
     prog = args[0]

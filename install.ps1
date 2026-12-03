@@ -1,4 +1,4 @@
-# Sheltie installer (Windows). Usage: powershell -File install.ps1 [-DryRun] [-Uninstall] [-NoHooks] [-NoHc] [-NoAutoUpdate] [-NoWrapClaude] [-Help]
+# Sheltie installer (Windows). Usage: powershell -File install.ps1 [-DryRun] [-Uninstall] [-NoHooks] [-WithHc] [-NoAutoUpdate] [-NoWrapClaude] [-Help]
 #   -NoWrapClaude / SHELTIE_NO_WRAP_CLAUDE=1: do not put a claude function in the PowerShell profiles (Windows PowerShell 5.1
 #   always, PowerShell 7 when pwsh is installed or its profile exists; under the Documents folder from
 #   [Environment]::GetFolderPath('MyDocuments'), SHELTIE_DOCUMENTS overrides it for tests). The function runs `sheltie run claude`
@@ -22,9 +22,12 @@
 #   SHELTIE_TAILSCALE (tailscale CLI path), SHELTIE_SKIP_TAILSCALE=1 (skip tailscale check/serve/pair; for tests),
 #   SHELTIE_HEALTH_TRIES (health check attempts, default 10), SHELTIE_STOP_WAIT (seconds to wait for the old
 #   server to free its port before killing it, default 15)
-#   -NoHc / SHELTIE_NO_HC=1: do not auto-install herdr-core when hc.exe is missing (otherwise the pinned
-#   herdr-core zip is downloaded, checked against the SHA256 below and installed into
-#   %LOCALAPPDATA%\Programs\herdr-core; failure never stops this install).
+#   herdr-core (hc) is optional. Without it hooks, approvals, transcripts and new Claude Code / Codex / Antigravity
+#   sessions (ACP) work; the terminal view, new sessions of other agents and `sheltie run` need hc. An hc already
+#   installed is found and used.
+#   -WithHc / SHELTIE_WITH_HC=1: when hc.exe is missing, download the pinned herdr-core zip, check it against the
+#   SHA256 below and install it into %LOCALAPPDATA%\Programs\herdr-core (failure never stops this install).
+#   -NoHc / SHELTIE_NO_HC=1: old option, still accepted; it does nothing now except win over -WithHc.
 #   If the original URL (HC_BASE_URL) fails to download or the hash differs, the same file is fetched from our
 #   mirror (HC_MIRROR_URL) and checked against the same hash.
 #   SHELTIE_HC_URL / SHELTIE_HC_SHA256: override that zip source (https URL or local file, http refused; no mirror
@@ -72,6 +75,7 @@
   $MODE = 'install'
   $NOHOOKS = $false
   $NOHC = $false
+  $WITHHC = $false
   $NOAUTO = $false
   $NOWRAP = $false
   $CMD_DIR = Join-Path $DATA 'bin'
@@ -129,7 +133,8 @@
     dry_pair = 'KyB7MH0gezF9IHBhaXI=' # dry-run pair
     pair_fail = '7ISk7LmY64qUIOuBneuCrOyngOunjCBwYWlyIOuqheugueydtCDsl4bqsbDrgpgg7Iuk7Yyo7ZaI64ukLiDshJzrsoTrpbwg7LWc7IugIOuyhOyghOycvOuhnCDrsJvslYQg64uk7IucIOyLpO2Wie2VmOqxsOuCmCwg7JWx7JeQIOyjvOyGjOyZgCDthqDtgbAoezB9KeydhCDsp4HsoJEg7J6F66Cl7ZW06528Lg==' # pair failed
     pair_skipped = 'KHRhaWxzY2FsZSDsl4bsnbQg7ISk7LmY7ZW07IScIHBhaXLripQg6rG064SI65yAKQ==' # pair skipped
-    no_hc_warn = 'aGVyZHItY29yZSDsl4bsnbQg7ISk7LmY7ZWc64ukOiDqs7Xsi50g7ZuF7Jy866Gc66eMIOuPmeyekSwgaGVyZHIg7YSw66+464SQIOq4sOuKpeydgCDqurzsp5AgKGhj66W8IOyTsOugpOuptCBTSEVMVElFX0hDPTzqsr3roZw+KQ==' # no_hc_warn
+    no_hc_done1 = 'aGVyZHItY29yZSDsl4bsnbQg7ISk7LmY7ZaI64ukLiDsirnsnbjCt+yniOusuCDri7UsIOuMgO2ZlCDrs7TquLAsIO2PsOyXkOyEnCBDbGF1ZGUgQ29kZcK3Q29kZXjCt0FudGlncmF2aXR5IOyDiCDshLjshZjsnYAg6re464yA66GcIOuQnOuLpC4=' # installed without hc
+    no_hc_done2 = '7YSw66+464SQIO2ZlOuptCDrs7TquLAsIOq3uCDrsJbsnZgg7JeQ7J207KCE7Yq4IOyDiCDshLjshZgsIHNoZWx0aWUgcnVu7J2AIGhlcmRyLWNvcmXqsIAg7ZWE7JqU7ZWY64ukOiDshKTsuZjquLDrpbwgLVdpdGhIY+uhnCDri6Tsi5wg7Iuk7ZaJKGlybeycvOuhnCDshKTsuZjtlojsnLzrqbQgJGVudjpTSEVMVElFX1dJVEhfSEM9JzEnIOuSpOyXkCDqsJnsnYAg7ZWcIOykhCku' # what needs hc
     hk_skip = 'KHswfTogezF9IOyXhuydjCwg7ZuFIOqxtOuEiOucgCk=' # hk_skip
     hk_added = 'ezB9ezF9IO2bhSDrk7HroZ06IHsyfQ==' # hk_added
     hk_updated = 'ezB9ezF9IO2bhSDqsLHsi6A6IHsyfQ==' # hk_updated
@@ -155,7 +160,7 @@
     mig_moved = '7ISk7KCV7J2EIOyYruqyvOuLpDogezB9IC0+IHsxfQ==' # config moved
     mig_link = 'ezB9IOqwgCDrp4Htgazri6QuIOunge2BrCDrjIDsg4Eg7Y+0642U66W8IHsxfSDroZwg7Jiu6riw6rGw64KYIHsxfSDrp4Htgazrpbwg7IOI66GcIOunjOuToCDrkqQg64uk7IucIOyLpO2Wie2VtOudvC4=' # old config is a link
     mig_hooks_left = '6rK96rOgOiDtm4XsnbQg7JWE7KeBIOydtOyghCDshJzrsoQg7YyM7J287J2EIOu2gOuluOuLpCh7MH0pLiB7MX0g7J2AIOyngOyasOyngCDslYrslZjri6QuIO2bheqzvCDtlajqu5ggaW5zdGFsbC5wczHsnYQg64uk7IucIOyLpO2Wie2VmOqxsOuCmCDqt7gg7YyM7J287JeQ7IScICd7Mn0nIGhvb2sg7ZWt66qp7J2EIOyngOybjOudvC4=' # old hooks left
-    help6 = 'ICAtTm9IYzogaGMoaGVyZHItY29yZSnqsIAg7JeG7Ja064+EIOyekOuPmSDshKTsuZjtlZjsp4Ag7JWK64qU64ukLiDtmZjqsr3rs4DsiJggU0hFTFRJRV9OT19IQz0xLCDshKTsuZgg7Iqk7YGs66a97Yq4IOy2nOyymCBTSEVMVElFX0hDX0lOU1RBTExFUihodHRwcyBVUkwg65iQ64qUIOuhnOy7rCDqsr3roZwp' # help line 6
+    help6 = 'ICAtV2l0aEhjOiBoYyhoZXJkci1jb3JlKeqwgCDsl4bsnLzrqbQg6rOg7KCVIOuyhOyghOydhCDrsJvslYQg7ZW07Iuc66W8IO2ZleyduO2VmOqzoCDshKTsuZjtlZzri6Qo7ZmY6rK967OA7IiYIFNIRUxUSUVfV0lUSF9IQz0xKS4g6riw67O47J2AIOuwm+yngCDslYrripTri6Qo7JeG7Ja064+EIENsYXVkZSBDb2RlwrdDb2RleMK3QW50aWdyYXZpdHkg7IOIIOyEuOyFmOydgCDrkJzri6QpLiAtTm9IY8K3U0hFTFRJRV9OT19IQz0x7J2AIOyYiOyghCDsmLXshZgo67Cb6riw66eMIO2VnOuLpCku' # help line 6
     hc_skip = 'KGhlcmRyLWNvcmUg7J6Q64+ZIOyEpOy5mCDqsbTrhIjrnIAp' # hc auto-install skipped
     hc_fail = 'aGVyZHItY29yZSDsnpDrj5kg7ISk7LmY66W8IOuquyDtlojri6QoezB9KS4=' # hc auto-install failed
     hc_http = 'aGVyZHItY29yZeuKlCBodHRwc+uhnOunjCDrsJvripTri6Q6IHswfQ==' # hc download https only
@@ -871,8 +876,9 @@ except Exception:
     return $null
   }
   function Install-Hc {
-    # Download the pinned herdr-core zip, check its SHA256 and install it. Never throws: returns the hc path or $null.
-    if ($NOHC -or $env:SHELTIE_NO_HC -eq '1') { Say (T 'hc_skip'); return $null }
+    # -WithHc only: download the pinned herdr-core zip, check its SHA256 and install it. Never throws: returns the hc path or $null.
+    if (-not $WITHHC) { return $null }  # default: herdr-core is optional and not downloaded
+    if ($NOHC) { Say (T 'hc_skip'); return $null }
     $src = $env:SHELTIE_HC_URL
     $mirror = $null
     if (-not $src) {
@@ -1278,6 +1284,7 @@ function claude {
     $c = Read-Config
     if ($NOWRAP) { $wrap = $false; $save = $true }
     elseif ($c -and $c.wrap_claude -eq $false) { $wrap = $false }
+    elseif (-not $HC) { return $false }  # sheltie run needs hc: without it the function only passes through, so do not ask or change
     elseif (-not $DRY -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
       $ans = ''
       try { $ans = [string](Read-Host (T 'wrap_ask').TrimEnd()) } catch { $ans = '' }
@@ -1742,6 +1749,7 @@ if n != c:
         '^--?uninstall$' { $MODE = 'uninstall' }
         '^--?no-?hooks$' { $NOHOOKS = $true }
         '^--?no-?hc$' { $NOHC = $true }
+        '^--?with-?hc$' { $WITHHC = $true }
         '^--?no-?auto-?update$' { $NOAUTO = $true }
         '^--?no-?wrap-?claude$' { $NOWRAP = $true }
         '^--?update$' { $MODE = 'update' }
@@ -1753,6 +1761,8 @@ if n != c:
     if ($env:SHELTIE_DRY_RUN -eq '1') { $DRY = $true }
     if ($env:SHELTIE_NO_HOOKS -eq '1') { $NOHOOKS = $true }
     if ($env:SHELTIE_NO_WRAP_CLAUDE -eq '1') { $NOWRAP = $true }
+    if ($env:SHELTIE_WITH_HC -eq '1') { $WITHHC = $true }
+    if ($env:SHELTIE_NO_HC -eq '1') { $NOHC = $true }
     if ($TASK -notmatch '^[A-Za-z0-9 ._-]+$') { Die 2 (T 'task_bad' $TASK) }
 
     $PORT = $env:SHELTIE_PORT
@@ -1829,7 +1839,7 @@ if n != c:
 
     # Only after the checks above pass: do not leave hc installed by an install that dies at the tailscale check.
     if ($HC_TRY) { $HC = Install-Hc }
-    if (-not $HC) { Say (T 'no_hc_warn'); $HC = '' }
+    if (-not $HC) { $HC = '' }
 
     # ---- 2. server file
     $SRC = $env:SHELTIE_SRC
@@ -2025,6 +2035,7 @@ if n != c:
     if (-not $DRY) { Show-WebUrl }
     if (-not $NOHOOKS) { Say (T 'hk_restart') }
     if ($wrapDone -and -not $DRY) { Say (T 'wrap_done') }
+    if (-not $HC) { Say (T 'no_hc_done1'); Say (T 'no_hc_done2') }
   } catch {
     if ($_.Exception.Message -ne 'HRExit') {
       [Console]::Error.WriteLine((T 'unexpected' $_.Exception.Message)); if ($env:SHELTIE_DEBUG -eq '1') { [Console]::Error.WriteLine($_.InvocationInfo.PositionMessage) }

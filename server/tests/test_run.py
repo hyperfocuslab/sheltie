@@ -152,6 +152,8 @@ class RunTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertIn("herdr-core", err)
         self.assertIn(sheltie.HC_INSTALL_HINT, err)
+        self.assertIn(sheltie.HC_WITH_OPTION, err)  # 설치기 옵션(--with-hc / -WithHc)으로 깔 수 있다고 알린다
+        self.assertIn("필요하다", err)
 
     def test_hc_path_not_executable(self):
         rc, err = self.run_cmd(["gemini"], FakeHc(), hc_path=os.path.join(self.tmp, "nope"))
