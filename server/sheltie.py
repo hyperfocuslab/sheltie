@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.33"
+SERVER_VERSION = "1.0.34"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -7405,6 +7405,60 @@ def agy_headless_parent(ppid=None, runner=None):
     except (OSError, subprocess.SubprocessError):
         return False
     return agy_print_mode((r.stdout or "").strip())
+# claude(2.1.333 실측): 데스크톱 세션의 Bash에서 `claude -p`를 돌리면 자식에도 부모의 CLAUDE_CODE_ENTRYPOINT=claude-desktop이
+# 그대로 남아 headless_claude(env)가 놓친다. 그래서 agy처럼 훅의 부모 프로세스(claude) 실행 줄의 -p/--print로 판별한다.
+CLAUDE_VALUE_FLAGS = frozenset((
+    "--model", "--permission-mode", "--max-turns", "--output-format", "--input-format", "--settings", "--append-system-prompt",
+    "--system-prompt", "--append-system-prompt-file", "--system-prompt-file", "--resume", "-r", "--session-id", "--fallback-model",
+    "--max-budget-usd", "--agent", "--agents", "--effort", "--json-schema", "--name", "-n", "--setting-sources", "--debug-file",
+    "--permission-prompt-tool", "--betas", "--plugin-dir", "--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools",
+    "--disallowed-tools", "--tools", "--mcp-config"))
+
+
+def claude_print_mode(cmdline):
+    """claude 실행 줄이 비대화형 한 번 실행(-p·--print)인가. 값을 받는 플래그의 값은 건너뛰고, 첫 위치 인자(프롬프트 글·하위 명령)를
+    만나면 아니다(ps 줄은 공백으로 쪼개져 값 안의 "-p"에 속을 수 있어서). node로 실행된 줄(node …/claude/cli.js)도 읽는다."""
+    toks = str(cmdline or "").split()
+    base = lambda t: os.path.basename(t).lower()
+    if toks and base(toks[0]) in ("node", "node.exe") and len(toks) > 1 and "claude" in toks[1].lower():
+        toks = toks[1:]
+    elif not toks or base(toks[0]) not in ("claude", "claude.exe"):
+        return False
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-p", "--print") or t.startswith("--print="):
+            return True
+        if not t.startswith("-"):
+            return False
+        i += 2 if t in CLAUDE_VALUE_FLAGS else 1
+    return False
+
+
+def claude_headless_parent(ppid=None, runner=None):
+    """이 훅을 부른 claude가 `claude -p` 한 번 실행인가(맥·리눅스 ps). 훅이 sh -c로 불리면 한두 단계 위까지 본다.
+    못 읽거나 Windows면 False(세션을 숨기지 않는다)."""
+    if IS_WINDOWS:
+        return False
+    runner = runner or subprocess.run
+    pid = os.getppid() if ppid is None else ppid
+    ps = next((p for p in ("/bin/ps", "/usr/bin/ps") if os.path.exists(p)), "ps")
+    for _ in range(3):
+        try:
+            r = runner([ps, "-o", "ppid=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=3, shell=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        parts = (r.stdout or "").strip().split(None, 1)
+        if len(parts) < 2:
+            return False
+        cmd = parts[1]
+        if os.path.basename(cmd.split()[0]).lower() in ("sh", "bash", "zsh", "dash"):
+            pid = parts[0]
+            continue
+        return claude_print_mode(cmd)
+    return False
+
+
 FOREIGN_HOOK_KEYS = ("workspaceRoot", "hookEventName", "cursor_version")
 # app 값은 hc status가 그 에이전트에 쓰는 이름(Qwen "qwen-code")이나 에이전트 이름 그대로
 HOOK_APPS = {"claude": "claude-code", "codex": "codex", "qwen": "qwen-code", "opencode": "opencode", "agy": "agy"}
@@ -14684,6 +14738,8 @@ def cmd_hook(args, stdin=None, stdout=None, env=None, timeout=HOOK_CLIENT_TIMEOU
         agent = args[0] if args else None
         if agent not in HOOK_AGENTS:
             return 0
+        if agent == "claude" and claude_headless_parent():
+            return 0  # `claude -p`: 상속된 CLAUDE_CODE_ENTRYPOINT=claude-desktop 때문에 env로는 못 거른다
         if agent == "agy" and agy_headless_parent():
             return 0  # `agy -p` 한 번 실행: 사람이 보는 세션이 아니다(headless_claude와 같은 이유)
         raw = (stdin if stdin is not None else sys.stdin.buffer).read(HOOK_MAX_BODY + 1)
@@ -14730,6 +14786,8 @@ def cmd_hook_wait(args, stdin=None, stderr=None, env=None, timeout=HOOK_CLIENT_T
             return 0
         agent = args[0] if args else None
         if agent not in HOOK_WAKE_AGENTS:
+            return 0
+        if agent == "claude" and claude_headless_parent():
             return 0
         raw = (stdin if stdin is not None else sys.stdin.buffer).read(HOOK_MAX_BODY + 1)
         if not raw or len(raw) > HOOK_MAX_BODY:

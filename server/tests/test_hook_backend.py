@@ -816,6 +816,17 @@ class HookCommandTests(HookBase):
             self.run_cmd("claude", load("claude-session-start-2.1.329.json"), env={"CLAUDE_CODE_ENTRYPOINT": ep})
         self.assertEqual(len(self.app.hooks.sessions), 1)
 
+    def test_headless_claude_by_parent_cmdline(self):
+        # 상속된 CLAUDE_CODE_ENTRYPOINT=claude-desktop이어도 부모가 `claude -p`면 넘긴다.
+        env = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}
+        with mock.patch.object(hr, "claude_headless_parent", return_value=True):
+            rc, out = self.run_cmd("claude", load("claude-session-start-2.1.329.json"), env=env)
+        self.assertEqual((rc, out), (0, b""))
+        self.assertEqual(self.app.hooks.sessions, {})
+        with mock.patch.object(hr, "claude_headless_parent", return_value=False):
+            self.run_cmd("claude", load("claude-session-start-2.1.329.json"), env=env)
+        self.assertEqual(len(self.app.hooks.sessions), 1)
+
     def test_server_down_prints_nothing(self):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))

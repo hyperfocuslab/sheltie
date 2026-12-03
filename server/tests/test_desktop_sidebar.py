@@ -268,6 +268,34 @@ class SidebarAppTest(SidebarBase):
         self.assertEqual(self.app.api_terminals()["terminals"][0]["caps"], ["send"])
 
 
+class ClaudePrintModeTest(unittest.TestCase):
+    def test_print(self):
+        long = "claude -p --model opus --permission-mode plan --max-turns 25 --output-format json --settings {\"a\":1} --append-system-prompt write -p flag now"
+        for line in ("claude -p hi", "/Users/x/.local/bin/claude --print hi", "claude --model opus -p x", long,
+                     "node /opt/claude/cli.js -p x"):
+            with self.subTest(line=line):
+                self.assertTrue(hr.claude_print_mode(line))
+
+    def test_interactive(self):
+        for line in ("claude", "claude --model opus", "claude --resume abc", "claude --append-system-prompt use a -p flag",
+                     "claude fix the -p flag", "claude mcp list -p", "python3 sheltie.py hook claude", "", None):
+            with self.subTest(line=line):
+                self.assertFalse(hr.claude_print_mode(line))
+
+    def test_parent_lookup(self):
+        class R:
+            def __init__(self, out):
+                self.stdout = out
+
+        outs = {"10": "20 sh -c hook", "20": "30 timeout 900 claude -p x"}
+        self.assertFalse(hr.claude_headless_parent(10, lambda a, **k: R(outs[a[-1]])))
+        outs["20"] = "30 claude -p x"
+        self.assertTrue(hr.claude_headless_parent(10, lambda a, **k: R(outs[a[-1]])))
+        self.assertTrue(hr.claude_headless_parent(20, lambda a, **k: R("1 claude --print hi")))
+        self.assertFalse(hr.claude_headless_parent(20, lambda a, **k: R("1 claude")))
+        self.assertFalse(hr.claude_headless_parent(20, lambda a, **k: R("")))
+
+
 class AgyPrintModeTest(unittest.TestCase):
     def test_print_flags(self):
         for line in ("agy -p say ok", "/Users/x/.local/bin/agy --print hello", "agy --prompt hi", "agy -p=hi",
