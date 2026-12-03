@@ -17,21 +17,21 @@
 
   // 폰 앱(Api.kt)과 같은 뜻의 한국어. 모르는 코드는 "서버 오류".
   const MESSAGES = {
-    installing: "PC가 에이전트를 설치하는 중이에요. 잠시 뒤에 다시 시도해 주세요.",
-    prompt_required: "이 PC에서는 첫 지시가 있어야 시작할 수 있어요.",
-    acp_failed: "에이전트를 시작하지 못했어요. PC의 로그인과 설치를 확인해 주세요.",
-    not_installed: "PC에 이 에이전트가 설치돼 있지 않아요.",
-    unauthorized: "토큰이 맞지 않아요. 다시 확인해 주세요.",
-    not_blocked: "이미 처리됐어요.",
-    prompt_changed: "요청이 바뀌었어요. 다시 골라 주세요.",
-    changed: "화면이 바뀌어서 아무것도 보내지 않았어요.",
-    needs_manual: "직접 선택해야 해요.",
-    no_always: "'이 세션 동안 허용' 항목이 없어요.",
-    not_running: "이미 멈춘 상태예요.",
-    unsupported: "PC 터미널에서 직접 실행한 세션이라 승인·질문 답만 할 수 있어요.",
-    bad_path: "홈 폴더 안의 폴더만 쓸 수 있어요.",
-    hc_refused: "처리하지 못했어요.",
-    network: "연결에 실패했어요.",
+    installing: "PC가 에이전트를 설치하는 중입니다. 잠시 뒤에 다시 시도해 주세요.",
+    prompt_required: "이 PC에서는 첫 지시가 있어야 시작할 수 있습니다.",
+    acp_failed: "에이전트를 시작하지 못했습니다. PC의 로그인과 설치를 확인해 주세요.",
+    not_installed: "PC에 이 에이전트가 설치돼 있지 않습니다.",
+    unauthorized: "토큰이 맞지 않습니다. 다시 확인해 주세요.",
+    not_blocked: "이미 처리됐습니다.",
+    prompt_changed: "요청이 바뀌었습니다. 다시 골라 주세요.",
+    changed: "화면이 바뀌어서 아무것도 보내지 않았습니다.",
+    needs_manual: "직접 선택해야 합니다.",
+    no_always: "'이 세션 동안 허용' 항목이 없습니다.",
+    not_running: "이미 멈춘 상태입니다.",
+    unsupported: "PC 터미널에서 직접 실행한 세션이라 승인·질문 답만 할 수 있습니다.",
+    bad_path: "홈 폴더 안의 폴더만 쓸 수 있습니다.",
+    hc_refused: "처리하지 못했습니다.",
+    network: "연결에 실패했습니다.",
   };
   function errorText(err) {
     if (!err) return MESSAGES.hc_refused;

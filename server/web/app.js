@@ -174,8 +174,8 @@
     S._mainKey = key;
     let html = "";
     if (S.conn === "error") {
-      swap(el, `<div class="center"><h2>서버에 연결할 수 없어요</h2>
-        <p>Sheltie 서버가 응답하지 않아요. 서버가 꺼져 있거나 토큰이 바뀌었을 수 있어요.</p>
+      swap(el, `<div class="center"><h2>서버에 연결할 수 없습니다</h2>
+        <p>Sheltie 서버가 응답하지 않습니다. 서버가 꺼져 있거나 토큰이 바뀌었을 수 있습니다.</p>
         <div class="btn-row"><button class="btn primary" data-act="retry">다시 시도</button><button class="btn" data-act="retoken">토큰 다시 입력</button></div></div>`);
       return;
     }
@@ -187,8 +187,8 @@
     const t = selected();
     if (!t) {
       swap(el, S.sessions.length
-        ? '<div class="center"><h2>세션을 골라 주세요</h2><p>왼쪽 목록에서 세션을 열면 대화가 여기에 보여요.</p></div>'
-        : `<div class="center"><h2>아직 세션이 없어요</h2><p>PC 터미널에서 Claude Code나 Codex를 띄우면 여기에 나타나요.</p><button class="btn primary" data-act="new">${I.plus}새 세션</button></div>`);
+        ? '<div class="center"><h2>세션을 골라 주세요</h2><p>왼쪽 목록에서 세션을 열면 대화가 여기에 보입니다.</p></div>'
+        : `<div class="center"><h2>아직 세션이 없습니다</h2><p>PC 터미널에서 Claude Code나 Codex를 띄우면 여기에 나타납니다.</p><button class="btn primary" data-act="new">${I.plus}새 세션</button></div>`);
       return;
     }
     const st = statusOf(t);
@@ -223,10 +223,10 @@
 
     html += '<div class="dock"><div class="dock-in">';
     if (prompt) html += cardHtml(prompt, t);
-    html += `<div class="composer"><textarea id="msg" rows="1" placeholder="답장" aria-label="답장"></textarea>
+    html += `<div class="composer"><textarea id="msg" rows="1" placeholder="답장" aria-label="답장" autocomplete="off" autocorrect="off" spellcheck="false" writingsuggestions="false" data-gramm="false"></textarea>
       ${canStop ? `<button class="stop" data-act="stop" aria-label="멈춤">${I.stop}멈춤</button>` : ""}
       <button class="send" data-act="send" aria-label="보내기" disabled>${I.up}</button></div>
-      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있어요."}</div>`}</div></div>`;
+      ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div></div>`;
     const changed = swap(el, html, keepForm);
     const ta = $("#msg");
     if (ta) {
@@ -279,13 +279,13 @@
     if (!S.roles) return "";
     const rows = ROLES.map(([id, name]) => `<button class="agent-row role-row" role="radio" aria-checked="${S.draftRole === id}" data-act="role" data-id="${id}"><b>${name}</b><span class="radio"></span></button>`).join("");
     return `<span class="lbl">역할</span><div role="radiogroup" aria-label="역할">${rows}</div>
-      <p class="hint">역할마다 마지막으로 쓴 에이전트를 불러오고 이번 선택을 기억해요.</p>`;
+      <p class="hint">역할마다 마지막으로 쓴 에이전트를 불러오고 이번 선택을 기억합니다.</p>`;
   }
   function limitWarnHtml() {
     const e = catalogEntry(S.draftAgent);
     if (!e || !e.limit || !e.limit.exhausted) return "";
     const when = e.limit.resets_at ? limitWhen(e.limit.resets_at) : null;
-    const text = when ? `${e.name} 한도를 다 썼어요. ${when}에 다시 채워져요.` : `${e.name} 한도를 다 썼어요.`;
+    const text = when ? `${e.name} 한도를 다 썼습니다. ${when}에 다시 채워집니다.` : `${e.name} 한도를 다 썼습니다.`;
     const fb = e.fallback ? catalogEntry(e.fallback) : null;
     return `<div class="limit-warn"><span class="auth-err" role="alert">${esc(text)}</span>${fb ? `<button class="btn" data-act="fallback" data-id="${esc(fb.id)}">대신 ${esc(fb.name)} 쓰기</button>` : ""}</div>`;
   }
@@ -300,7 +300,7 @@
       <label class="lbl" for="np">폴더</label><input class="field mono" id="np" spellcheck="false" autocomplete="off">
       ${S.folderError ? `<div class="auth-err" role="alert">${esc(S.folderError)}</div>` : ""}
       <div class="chips">${chips.map((r) => `<button data-act="path" data-p="${esc(r)}">~/${esc(r)}</button>`).join("")}</div>
-      <label class="lbl" for="pp">첫 프롬프트</label><textarea class="field" id="pp" placeholder="에이전트에게 맡길 일을 적어 주세요"></textarea>
+      <label class="lbl" for="pp">첫 프롬프트</label><textarea class="field" id="pp" autocomplete="off" autocorrect="off" spellcheck="false" writingsuggestions="false" data-gramm="false" placeholder="에이전트에게 맡길 일을 적어 주세요"></textarea>
       ${S.newError ? `<div class="auth-err" role="alert">${esc(S.newError)}</div>` : ""}
       <div class="form-actions"><button class="btn primary" data-act="start" disabled>시작</button><button class="btn" data-act="cancelNew">취소</button></div></div></div>`;
   }
@@ -321,13 +321,13 @@
     a.hidden = S.auth !== "token";
     if (a.hidden) { a._h = null; return; }
     swap(a, `<div class="auth-box"><img src="marks/sheltie-mark.png" alt="">
-      <h1>토큰을 붙여 넣어 연결해요</h1>
-      <p>이 PC에서 Sheltie 서버가 돌고 있어요. 서버 설정 파일 <code>~/.config/sheltie/config.json</code>의 <code>token</code> 값을 복사해 아래에 붙여 넣으세요. 토큰은 주소창에 넣지 않고 이 브라우저에만 저장해요.</p>
+      <h1>토큰을 붙여 넣어 연결합니다</h1>
+      <p>이 PC에서 Sheltie 서버가 돌고 있습니다. 서버 설정 파일 <code>~/.config/sheltie/config.json</code>의 <code>token</code> 값을 복사해 아래에 붙여 넣으세요. 토큰은 주소창에 넣지 않고 이 브라우저에만 저장합니다.</p>
       <label class="lbl first" for="tk">토큰</label>
       <input class="field mono" id="tk" type="password" autocomplete="off" spellcheck="false" placeholder="토큰 붙여 넣기">
       ${S.authError ? `<div class="auth-err" role="alert">${esc(S.authError)}</div>` : ""}
       <button class="btn primary block" data-act="token"${S.busy ? " disabled" : ""}>연결</button>
-      <div class="auth-foot">폰 앱과 같은 토큰이에요. 앱을 연결할 때 쓴 QR에도 들어 있어요. 주소마다 따로 저장돼서 localhost와 원격 주소에서 각각 한 번씩 붙여 넣어야 해요.</div></div>`, true);
+      <div class="auth-foot">폰 앱과 같은 토큰입니다. 앱을 연결할 때 쓴 QR에도 들어 있습니다. 주소마다 따로 저장돼서 localhost와 원격 주소에서 각각 한 번씩 붙여 넣어야 합니다.</div></div>`, true);
   }
 
   function render() {
