@@ -57,6 +57,7 @@
   if (-not $LOCAL) { $LOCAL = Join-Path $env:USERPROFILE 'AppData\Local' }
   $DATA = Join-Path $LOCAL 'sheltie'
   $SERVER = Join-Path $DATA 'sheltie.py'
+  $WEB_DIR = Join-Path $DATA 'web'  # web screen files (server/sheltie.py web_root: next to the server file)
   $TASK_COPY = Join-Path $DATA 'windows-task.xml'
   $LOGFILE = Join-Path $DATA 'sheltie.log'
   $CONFIG_DIR = Join-Path $env:USERPROFILE '.config\sheltie'
@@ -206,6 +207,14 @@
     src_hash = '67Cb7J2AIOyEnOuyhCDtjIzsnbzsnbQg66a066as7IqkIG1hbmlmZXN0Lmpzb27snZgg7ZW07Iuc7JmAIOuLpOultOuLpDogezB9' # server file hash differs from release manifest
     upd_task_fail = '6rK96rOgOiDsnpHsl4Ug7KCV7J2Y66W8IOuwlOq+uOyngCDrqrvtlojri6QoezB9KS4g6rSA66as7J6QIOq2jO2VnOycvOuhnCDshKTsuZjtlZwg7J6R7JeF7J28IOyImCDsnojri6QuIOyEpOy5mOq4sOulvCDsnbzrsJggUG93ZXJTaGVsbOyXkOyEnCDtlZwg67KIIOuLpOyLnCDsi6TtlontlZjrqbQg67CU64CQ64ukLg==' # task XML not changed (admin-created task)
     upd_err = '7JeF642w7J207Yq4IOykkSDsmKTrpZg6IHswfQ==' # error during update
+    web_none = 'KOybuSDtmZTrqbQg7YyM7J28IOyXhuydjDogezB9KQ==' # no web files next to the server file
+    dry_web = 'KyDsm7kg7ZmU66m0IO2MjOydvCB7MH0gLT4gezF9' # dry-run web files
+    web_fail = '6rK96rOgOiDsm7kg7ZmU66m0IO2MjOydvOydhCDrkZDsp4Ag66q77ZaI64ukLiDshJzrsoTripQg6re464yA66GcIOyEpOy5mO2VnOuLpCjsm7kg7ZmU66m07J2AIOuLpOydjCDsl4XrjbDsnbTtirgg65WMIOyxhOybjOynhOuLpCku' # web files failed on install
+    web_fallback = 'UEMg7Ju5IO2ZlOuptDogaHR0cDovL2xvY2FsaG9zdDp7MH0v' # web address fallback
+    upd_web_nodir = '67Cb7J2AIOybuSDtmZTrqbQg7YyM7J28IO2PtOuNlOqwgCDsl4bri6Q6IHswfQ==' # update: SHELTIE_WEB folder missing
+    upd_web_place = '7Ju5IO2ZlOuptCDtjIzsnbzsnYQg65GQ7KeAIOuqu+2WiOuLpDogezB9' # update: could not place web files
+    upd_web_skip = '6rK96rOgOiDsm7kg7ZmU66m0IO2MjOydvOydhCDrsJvsp4Ag66q77ZW0IOydtOyghOuMgOuhnCDrkZTri6Qo7ISc67KEIOyXheuNsOydtO2KuOuKlCDqs4Tsho0pLg==' # update: web download failed, kept
+    upd_web_rb = '6rK96rOgOiDsnbTsoIQg7Ju5IO2ZlOuptCDtjIzsnbzsnYQg65CY64+M66as7KeAIOuqu+2WiOuLpDogezB9' # update: web rollback failed
     help7 = 'ICAtTm9BdXRvVXBkYXRlOiDshJzrsoQg7J6Q64+ZIOyXheuNsOydtO2KuOulvCDrgYjri6Qo7ISk7KCVIGF1dG9fdXBkYXRlOiBmYWxzZSwg64uk7IucIOyEpOy5mO2VtOuPhCDqt7jrjIDroZwpLiAtVXBkYXRl64qUIOyekOuPmSDsl4XrjbDsnbTtirjqsIAg67aA66W464ukKOyCrOuejOydtCDsk7Dsp4Ag7JWK64qU64ukKS4=' # help line 7
     wrap_ask = 'Y2xhdWRl66W8IFNoZWx0aWXroZwg6rCQ7IyA6rmM7JqUPyDtj7Dsl5DshJwg6riAIOuztOuCtOq4sMK37ZmU66m0IOuztOq4sOq5jOyngCDrkKnri4jri6QgW1kvbl0g' # wrap_ask
     wrap_added = 'ezB9IOyXkCBjbGF1ZGUg7ZWo7IiY66W8IOuEo+yXiOuLpC4=' # wrap_added
@@ -1520,8 +1529,57 @@ if n != c:
       Start-Sleep -Seconds 1
     }
   }
+  # Web screen files (install folder web\) through the server file's web-install (same name rules and atomic swap as
+  # install_web in server/sheltie.py). Returns its exit code: 0 placed, 3 the release has no web files, else failed
+  # (the old web\ is left as it was).
+  function Web-Install([string]$Srv, [string[]]$A) {
+    $ErrorActionPreference = 'Continue'  # function scope: native stderr lines must not throw
+    $oldUtf8 = $env:PYTHONUTF8
+    $env:PYTHONUTF8 = '1'
+    $rc = 1
+    try {
+      $lines = @(& $PY $Srv 'web-install' @A 2>&1 | ForEach-Object { "$_" })
+      $rc = $LASTEXITCODE
+      foreach ($l in $lines) { if ("$l".Trim()) { Say "$l" } }
+    } catch {
+      $rc = 1
+    } finally {
+      $env:PYTHONUTF8 = $oldUtf8
+    }
+    if ($null -eq $rc) { $rc = 1 }
+    return [int]$rc
+  }
+  # Print the PC web screen address with the server's `web` command (never the token).
+  function Show-WebUrl {
+    $ErrorActionPreference = 'Continue'  # function scope: native stderr lines must not throw
+    $oldUtf8 = $env:PYTHONUTF8
+    $env:PYTHONUTF8 = '1'
+    $rc = 1
+    $wl = @()
+    try {
+      $wl = @(& $PY $SERVER 'web' 2>&1 | ForEach-Object { "$_" })
+      $rc = $LASTEXITCODE
+    } catch { $rc = 1 } finally { $env:PYTHONUTF8 = $oldUtf8 }
+    if ($rc -eq 0) { foreach ($l in $wl) { if ("$l".Trim()) { Say "$l" } } } else { Say (T 'web_fallback' $PORT) }
+  }
+  # Undo this update's web files: back to web.prev, or remove web\ (and the empty web.prev marker) when there was none
+  # before.
+  function Web-Rollback {
+    if (-not $script:webSet) { return }
+    $script:webSet = $false
+    try {
+      if ($script:hadWeb -and (Test-Path -LiteralPath "$WEB_DIR.prev" -PathType Container)) {
+        if (Test-Path -LiteralPath $WEB_DIR) { Remove-Item -LiteralPath $WEB_DIR -Recurse -Force -ErrorAction Stop }
+        Move-Item -LiteralPath "$WEB_DIR.prev" -Destination $WEB_DIR -ErrorAction Stop
+      } elseif (-not $script:hadWeb) {
+        if (Test-Path -LiteralPath $WEB_DIR) { Remove-Item -LiteralPath $WEB_DIR -Recurse -Force -ErrorAction Stop }
+        if (Test-Path -LiteralPath "$WEB_DIR.prev") { Remove-Item -LiteralPath "$WEB_DIR.prev" -Recurse -Force -ErrorAction Stop }
+      }
+    } catch { [Console]::Error.WriteLine((T 'upd_web_rb' "$WEB_DIR.prev")) }
+  }
   function Update-Fail([string]$Why, [switch]$Permanent) {
     # Before the server file changed. -Permanent: the release itself is wrong (syntax, version line).
+    Web-Rollback
     [Console]::Error.WriteLine((T 'upd_abort' $Why))
     if (Test-Path -LiteralPath $CONFIG_DIR -PathType Container) { Update-Status 'failed' $script:NEWV $script:OLDV $Why (-not $Permanent) }
     $global:HRCode = 1
@@ -1533,6 +1591,8 @@ if n != c:
     $now = { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 }
     $script:NEWV = ''
     $script:OLDV = ''
+    $script:webSet = $false
+    $script:hadWeb = $false
     if (-not (Test-Path -LiteralPath $CONFIG -PathType Leaf)) { Update-Fail (T 'upd_nocfg' $CONFIG) }
     if (-not (Test-Path -LiteralPath $SERVER -PathType Leaf)) { Update-Fail (T 'upd_noserver' $SERVER) }
     $src = $env:SHELTIE_SRC
@@ -1556,7 +1616,17 @@ if n != c:
     $oldv = $script:OLDV
     if (-not $oldv) { $oldv = '?' }
     Say (T 'upd_start' $oldv $script:NEWV)
-    if ($DRY) { Say (T 'upd_dry' $SERVER $src $wait $script:NEWV); return }
+    # Web files: the folder the server downloaded and hash-checked (SHELTIE_WEB). Without it (started by an older server
+    # that does not know web files) the new server file fetches them from the signed release manifest; if that fails
+    # only the web screen stays as it was and the server update goes on.
+    $webSrc = $env:SHELTIE_WEB
+    $webMan = ''
+    if ($cfg -and ($cfg.PSObject.Properties.Name -contains 'update_url') -and [string]$cfg.update_url) { $webMan = [string]$cfg.update_url }
+    if (-not $webMan) { $webMan = $DEFAULT_SRC.Substring(0, $DEFAULT_SRC.LastIndexOf('/')) + '/manifest.json' }
+    if ($DRY) {
+      if ($webSrc) { Say (T 'dry_web' $webSrc $WEB_DIR) } else { Say (T 'dry_web' $webMan $WEB_DIR) }
+      Say (T 'upd_dry' $SERVER $src $wait $script:NEWV); return
+    }
     $prev = "$SERVER.prev"
     try { Copy-Item -LiteralPath $SERVER -Destination $prev -Force -ErrorAction Stop } catch { Update-Fail (T 'upd_keep' $prev) }
     $t0 = & $now
@@ -1568,6 +1638,23 @@ if n != c:
       # The task's 1-minute repetition can start a server right after the stop: stop again (it fires once a minute).
       for ($i = 0; $i -lt 2 -and (Port-Open ([int]$port)); $i++) { Stop-Old @([int]$port) -NoDie }
       if (Port-Open ([int]$port)) { Update-Fail (T 'upd_portbusy' $port) }
+      # Web files while the server is stopped (it may hold a file open). Update-Fail from here undoes them (Web-Rollback).
+      # A web.prev left by an earlier update is not this update's (the server must not roll back to it).
+      Remove-Item -LiteralPath "$WEB_DIR.prev" -Recurse -Force -ErrorAction SilentlyContinue
+      $script:hadWeb = (Test-Path -LiteralPath $WEB_DIR -PathType Container)
+      if ($webSrc) {
+        if (-not (Test-Path -LiteralPath $webSrc -PathType Container)) { Update-Fail (T 'upd_web_nodir' $webSrc) }
+        $script:webSet = $true
+        $wrc = Web-Install $src @('--dir', $WEB_DIR, '--from-dir', $webSrc, '--keep-prev')
+        if ($wrc -ne 0) { $script:webSet = $false; Update-Fail (T 'upd_web_place' $WEB_DIR) }
+      } else {
+        $script:webSet = $true
+        $wrc = Web-Install $src @('--dir', $WEB_DIR, '--manifest', $webMan, '--keep-prev')
+        if ($wrc -ne 0) {
+          $script:webSet = $false
+          if ($wrc -ne 3) { [Console]::Error.WriteLine((T 'upd_web_skip')) }
+        }
+      }
       $tmp = Join-Path $DATA ('sheltie.' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp')
       $placed = $false
       try {
@@ -1614,6 +1701,8 @@ if n != c:
       if ($good) {
         Update-Status 'ok' $script:NEWV $script:OLDV ''
         Remove-Item -LiteralPath "$TASK_COPY.prev" -Force -ErrorAction SilentlyContinue
+        # Keep web.prev: if the new server crash-loops within the watch time (1 hour) the server rolls back to
+        # sheltie.py.prev and web.prev together (startup_guard); it removes web.prev when the watch ends (settle).
         Say (T 'upd_ok' $script:NEWV)
         return
       }
@@ -1629,6 +1718,7 @@ if n != c:
         $back = $true
       } catch {} finally { Remove-Item -LiteralPath $rt -Force -ErrorAction SilentlyContinue }
       if (-not $back) { [Console]::Error.WriteLine((T 'upd_rb_copy' $prev $SERVER)) }
+      Web-Rollback
       if ($reload -and (Test-Path -LiteralPath "$TASK_COPY.prev" -PathType Leaf)) {
         Move-Item -LiteralPath "$TASK_COPY.prev" -Destination $TASK_COPY -Force -ErrorAction SilentlyContinue
         $rc = Run 'schtasks' @('/Create', '/TN', $TASK, '/XML', $TASK_COPY, '/F') -Quiet
@@ -1796,6 +1886,24 @@ if n != c:
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
       }
     }
+    # ---- 2a. web screen files (install folder web\): web\ next to a local server file (install from the repo), else
+    # manifest.json next to an https server file (signature, version and hashes checked). A failure only leaves the web
+    # screen out (the next update fills it); the install goes on.
+    $wArgs = $null
+    $wFrom = ''
+    if ($SRC -like 'https://*') {
+      $wFrom = $SRC.Substring(0, $SRC.LastIndexOf('/')) + '/manifest.json'
+      $wArgs = @('--dir', $WEB_DIR, '--manifest', $wFrom)
+    } else {
+      $wFrom = Join-Path (Split-Path -Parent $SRC) 'web'
+      if (Test-Path -LiteralPath $wFrom -PathType Container) {
+        $wFrom = (Resolve-Path -LiteralPath $wFrom).Path
+        $wArgs = @('--dir', $WEB_DIR, '--from-dir', $wFrom)
+      }
+    }
+    if (-not $wArgs) { Say (T 'web_none' $wFrom) }
+    elseif ($DRY) { Say (T 'dry_web' $wFrom $WEB_DIR) }
+    elseif ((Web-Install $SERVER $wArgs) -ne 0) { [Console]::Error.WriteLine((T 'web_fail')) }
     # Previous install: only now that the new server file is in place (and before init makes a new token).
     Old-StopMove
     if ($DRY) { Say (T 'dry_init' $PY $SERVER) }
@@ -1913,6 +2021,8 @@ if n != c:
     } else {
       Say (T 'pair_skipped')
     }
+    # PC web screen address (no token: only where the config file is)
+    if (-not $DRY) { Show-WebUrl }
     if (-not $NOHOOKS) { Say (T 'hk_restart') }
     if ($wrapDone -and -not $DRY) { Say (T 'wrap_done') }
   } catch {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sheltie: 맥미니의 herdr-core(`hc`) 위 Claude Code 에이전트를 아이폰에서 지켜보고 답하는 개인용 중계 서버.
 
-Tailscale 주소에만 열리고, 모든 요청에 Bearer 토큰이 필요하다. 표준 라이브러리만 쓴다.
+Tailscale 주소에만 열리고, API·훅 요청에 Bearer 토큰이 필요하다(웹 화면 정적 파일 web/만 토큰 없음). 표준 라이브러리만 쓴다.
 hc는 항상 argv 리스트(shell=False)로 부르며, 임의 명령을 실행하는 경로는 없다.
 
 명령
@@ -9,6 +9,8 @@ hc는 항상 argv 리스트(shell=False)로 부르며, 임의 명령을 실행�
   python3 sheltie.py serve      서버 실행(기본 동작).
   python3 sheltie.py test-push  등록된 모든 기기에 시험 푸시 1건.
   python3 sheltie.py pair       앱 연결용 QR과 sheltie:// 주소 출력(설정 public_url, 없으면 Tailscale 이름).
+  python3 sheltie.py web        PC 웹 화면 주소 출력(예: http://localhost:8790/). 토큰은 출력하지 않는다.
+  python3 sheltie.py web-install --dir D (--from-dir S | --manifest M) [--keep-prev]  설치기가 웹 화면 파일을 놓는다.
   python3 sheltie.py hook claude|codex|qwen|opencode|agy  에이전트 훅이 부른다(stdin 훅 JSON → 로컬 서버 → stdout 결정 JSON).
 
 폰 접속: 맥미니 방화벽이 Homebrew Python의 들어오는 연결을 막으므로 127.0.0.1에만 열고
@@ -41,6 +43,7 @@ Windows(Python 3.9+, 표준 라이브러리만): 같은 파일 하나로 돈다.
 """
 import base64
 from datetime import datetime
+import glob
 import hashlib
 import hmac
 import http.client
@@ -58,6 +61,7 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -133,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.24"
+SERVER_VERSION = "1.0.29"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -4097,6 +4101,12 @@ def parse_transcript(lines, limit=50):
         if typ == "response_item":  # Codex rollout 줄
             _codex_record(rec.get("payload"), turns, tools)
             continue
+        if typ == "event_msg":  # Codex 턴 끝의 오류(모델 미지원·사용 한도): 조용히 끝나지 않게 한 줄 보인다
+            ep = rec.get("payload")
+            err = ep.get("error") if isinstance(ep, dict) and ep.get("type") == "task_complete" else None
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+                _codex_add(turns, "assistant", [{"kind": "text", "text": _cap("Error: " + err["message"].strip())}])
+            continue
         att = rec.get("attachment")
         if typ == "attachment" and isinstance(att, dict) and att.get("type") == "queued_command":
             # 작업 중에 보낸 사용자 말. Claude Code는 user 줄 대신 첨부로 남긴다.
@@ -5383,8 +5393,14 @@ def _context_tail_lines(path):
     return data.decode("utf-8", "replace").split("\n")
 
 
+# ACP(claude-agent-acp)가 usage_update로 알려 준 모델별 맥락 창 {모델 id: size}. Claude Code가 결과의 modelUsage로 확정한
+# 값이라(계정·요금제마다 1M 여부가 다르다) 기록 파일 계산보다 맞다. AcpManager가 채우고 acp_sessions.json에 남긴다.
+CLAUDE_CONTEXT_SEEN = {}
+
+
 def claude_context_window(model, used, home):
-    """Claude 맥락 창 크기. 설정 model에 [1m]이 있으면 1M, 모르면 used가 20만을 넘을 때만 1M(넘었다면 1M 창이다)."""
+    """Claude 맥락 창 크기. 설정 model에 [1m]이 있으면 1M, ACP가 이 모델의 창을 알려 줬으면 그 값, 모르면 used가
+    20만을 넘을 때만 1M(넘었다면 1M 창이다)."""
     setting = None
     try:
         with open(os.path.join(home, ".claude", "settings.json"), "rb") as f:
@@ -5396,6 +5412,9 @@ def claude_context_window(model, used, home):
     for m in (setting, model):
         if isinstance(m, str) and "[1m]" in m.lower():
             return 1_000_000
+    seen = CLAUDE_CONTEXT_SEEN.get(model) if isinstance(model, str) else None
+    if seen:
+        return max(seen, used)
     return 1_000_000 if used > 200_000 else 200_000
 
 
@@ -5430,6 +5449,24 @@ def codex_context(path):
         size = info.get("model_context_window")
         size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else None
         return {"used": used, "size": size, "agent": "codex"}
+    return None
+
+
+def codex_turn_error(path):
+    """Codex rollout의 마지막 턴 끝(task_complete)에 오류가 있으면 그 문구(모델 미지원·사용 한도 등), 없으면 None."""
+    for line in reversed(_context_tail_lines(path)):
+        if '"task_complete"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        p = d.get("payload") if isinstance(d, dict) else None
+        if not isinstance(p, dict) or p.get("type") != "task_complete":
+            continue
+        err = p.get("error")
+        msg = err.get("message") if isinstance(err, dict) else None
+        return msg.strip()[:300] if isinstance(msg, str) and msg.strip() else None
     return None
 
 
@@ -7202,6 +7239,7 @@ AGY_HOLD_TOOLS = ("run_command", "write_file", "edit_file", "replace_file_conten
 AGY_HOOK_TITLES = {"run_command": "Shell command", "write_file": "Write file", "edit_file": "Edit file",
                    "replace_file_content": "Edit file", "multi_replace_file_content": "Edit file",
                    "send_command_input": "Command input"}
+CLAUDE_HOOK_TITLES = {"Bash": "Bash command", "Write": "Create file", "Edit": "Edit file"}
 AGY_ARG_KEYS = {"CommandLine": "command", "Path": "file_path", "Content": "content", "toolSummary": "description"}
 HOOK_HOLD_SEC = 540           # 훅 타임아웃(600초)보다 짧게. 지나면 결정 없이 {} → 터미널 대화상자로
 HOOK_CLIENT_TIMEOUT = 590     # hook 하위 명령이 서버 답을 기다리는 상한(초)
@@ -7572,8 +7610,9 @@ class HookHold:
     """붙잡힌 훅 요청 하나. state: waiting → decided(폰 답) | gone(PC가 먼저 답해 연결 끊김) | expired(시간 초과)."""
 
     def __init__(self, agent, event_name, kind, tool_name, tool_input, status, prompts, always_perms=None,
-                 questions=None):
+                 questions=None, acp=False):
         self.agent = agent
+        self.acp = acp  # ACP session/request_permission 붙잡기: 결과는 훅 출력이 아니라 {decision} 모양(acp_outcome이 읽는다)
         self.event_name = event_name
         self.kind = kind  # permission | question | plan
         self.tool_name = tool_name
@@ -7594,7 +7633,7 @@ class HookHold:
         return self.prompts[min(self.qi, len(self.prompts) - 1)]
 
     def allow(self, updated_input=None, perms=None):
-        if self.agent == "agy":
+        if self.agent == "agy" or self.acp:
             return {"decision": "allow", "always": True} if perms else {"decision": "allow"}
         if self.event_name == "PreToolUse":
             out = {"hookEventName": "PreToolUse", "permissionDecision": "allow"}
@@ -7608,7 +7647,7 @@ class HookHold:
         return {"hookSpecificOutput": out}
 
     def deny(self, message=HOOK_REJECT_MSG):
-        if self.agent == "agy":
+        if self.agent == "agy" or self.acp:
             return {"decision": "deny", "reason": message}
         if self.event_name == "PreToolUse":
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -7654,7 +7693,7 @@ def hook_permission_hold(agent, body):
         question = "Permission required"
         yes, no, text = OPENCODE_PERM_LABELS[0], OPENCODE_PERM_LABELS[2], opencode_hook_body(inp)
     else:
-        title = {"Bash": "Bash command", "Write": "Create file", "Edit": "Edit file"}.get(tool, tool)
+        title = CLAUDE_HOOK_TITLES.get(tool, tool)
         question = "Do you want to proceed?"
     options = [(yes, None)]
     always = None
@@ -7674,9 +7713,9 @@ def hook_permission_hold(agent, body):
                     [_hook_card_id(p, inp, nonce)], always_perms=perms)
 
 
-def acp_permission_hold(tool, inp, options, title=None):
-    """agy acp의 session/request_permission → 훅 승인 카드와 같은 모양의 붙잡기. allow_always 선택지가 있으면
-    "이 세션 동안 허용" 카드 선택지를 더한다(always_perms가 그 표시)."""
+def acp_permission_hold(tool, inp, options, title=None, agent="agy"):
+    """ACP의 session/request_permission → 훅 승인 카드와 같은 모양의 붙잡기. allow_always 선택지가 있으면
+    "이 세션 동안 허용" 카드 선택지를 더한다(always_perms가 그 표시). 카드 제목은 에이전트별 표(ACP_AGENTS titles)."""
     nonce = secrets.token_hex(8)
     has_always = any(isinstance(o, dict) and o.get("kind") == "allow_always" for o in options)
     opts = [("Yes", None)]
@@ -7686,11 +7725,12 @@ def acp_permission_hold(tool, inp, options, title=None):
         opts.append(("Yes, and don't ask again this session", None))
     reject = len(opts)
     opts.append(("No", None))
-    p = _finish("approval", AGY_HOOK_TITLES.get(tool) or title or tool, "Do you want to proceed?",
+    titles = ACP_AGENTS[agent]["titles"]
+    p = _finish("approval", titles.get(tool) or title or tool, "Do you want to proceed?",
                 hook_tool_body(tool, inp), opts, selected=0, always_index=always, reject_index=reject)
-    status = {"state": "blocked", "kind": "permission", "msg": "approve %s" % tool, "app": HOOK_APPS["agy"]}
-    return HookHold("agy", "PermissionRequest", "permission", tool, inp, status, [_hook_card_id(p, inp, nonce)],
-                    always_perms=["session"] if has_always else None)
+    status = {"state": "blocked", "kind": "permission", "msg": "approve %s" % tool, "app": HOOK_APPS[agent]}
+    return HookHold(agent, "PermissionRequest", "permission", tool, inp, status, [_hook_card_id(p, inp, nonce)],
+                    always_perms=["session"] if has_always else None, acp=True)
 
 
 def hook_question_hold(agent, body):
@@ -8175,6 +8215,7 @@ class HookBackend:
         self.wall = wall
         self.titles = titles  # DesktopTitles 또는 None(제목 없이 폴더 이름)
         self.agy_titles = agy_titles  # AgyTitles 또는 None
+        self.acp_titles = None  # tid → ACP로 연 세션의 첫 글 제목(AcpManager.title) 또는 None
         self.lock = threading.Lock()
         self.sessions = {}
         self._agy_busy_tids = set()
@@ -8581,15 +8622,41 @@ class HookBackend:
         return sid, cwd, None
 
     def claim_agy_turn(self, tid):
-        """ACP로 새 세션을 열 때: 방금 등록한 세션을 working으로 잠근다(대화 DB가 아직 없어 begin_agy_send를 못 쓴다)."""
+        """ACP로 새 세션을 열 때: 방금 등록한 세션을 working으로 잠근다(대화 DB가 아직 없어 begin_agy_send를 못 쓴다).
+        이름은 agy 때 것이지만 ACP로 여는 모든 에이전트(Claude Code·Codex)에 쓴다."""
         with self.lock:
             s = self.sessions.get(tid)
             if s is None:
                 return False
             s["agy_busy"] = True
-            s["base"] = {"state": "working", "app": "agy"}
+            s["base"] = {"state": "working", "app": HOOK_APPS[s["agent"]]}
             s["status_ms"] = int(self.wall() * 1000)
             return True
+
+    def set_done_msg(self, tid, msg):
+        """턴이 오류로 끝났다: 끝난(done) 상태에 한 줄 문구를 붙인다(다음 턴이 시작되면 base가 새로 바뀌며 사라진다)."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None or s["base"].get("state") != "done":
+                return False
+            s["base"] = dict(s["base"], msg=msg[:200])
+            s["status_ms"] = int(self.wall() * 1000)
+            return True
+
+    def begin_acp_send(self, tid):
+        """ACP로 연 Claude Code·Codex 세션에 이어 말하기 시작: 안 바쁘면 working으로 잠그고 None, 바쁘면 'busy'
+        (ACP 턴이 돌거나, 승인 대기거나, 같은 대화를 PC 터미널에서 쓰는 중이라 훅이 working을 알렸다), 세션이 없으면
+        'unsupported'."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None:
+                return "unsupported"
+            if s["holds"] or s["base"].get("state") == "working" or s.get("agy_busy"):
+                return "busy"
+            s["agy_busy"] = True
+            s["base"] = {"state": "working", "app": HOOK_APPS[s["agent"]]}
+            s["status_ms"] = int(self.wall() * 1000)
+        return None
 
     def end_agy_send(self, tid, reset_done=False):
         with self.lock:
@@ -8599,7 +8666,7 @@ class HookBackend:
                 return
             s["agy_busy"] = False
             if reset_done and s["base"].get("state") == "working":
-                s["base"] = {"state": "done", "app": "agy"}
+                s["base"] = {"state": "done", "app": HOOK_APPS[s["agent"]]}
                 s["status_ms"] = int(self.wall() * 1000)
                 s["turn"] += 1  # Stop 훅 없이 끝난 턴(취소·훅 미설치)도 끝남 알림 판정이 새 턴으로 본다
 
@@ -8633,14 +8700,19 @@ class HookBackend:
             return {"state": sb_entry["state"], "app": s["base"]["app"]}
         return dict(s["base"])
 
-    def _name(self, agent, session_id, folder):
-        """Claude·Antigravity 세션은 앱 대화 제목, 없으면 폴더 이름. 잠금 밖에서 부른다(파일을 읽을 수 있다)."""
+    def _name(self, agent, session_id, folder, tid=None):
+        """Claude·Antigravity 세션은 앱 대화 제목, 없으면 ACP로 연 세션의 첫 글 제목, 없으면 폴더 이름.
+        잠금 밖에서 부른다(파일을 읽을 수 있다)."""
         if agent == "claude" and self.titles is not None:
             t = self.titles.title(session_id)
             if t:
                 return t
         if agent == "agy" and self.agy_titles is not None:
             t = self.agy_titles.title(session_id)
+            if t:
+                return t
+        if tid is not None and self.acp_titles is not None:
+            t = self.acp_titles(tid)
             if t:
                 return t
         return folder
@@ -8661,7 +8733,7 @@ class HookBackend:
                 rows.append(({"address": tid, "name": name, "cwd": cwd, "agent": s["agent"], "state": "live",
                               "turn": s["turn"]}, s["session_id"]))
         for r, sid in rows:
-            r["name"] = self._name(r["agent"], sid, r["name"])
+            r["name"] = self._name(r["agent"], sid, r["name"], r["address"])
         out = [r for r, _ in rows]
         for tid, e in sb.items():
             if tid not in seen:
@@ -8683,7 +8755,7 @@ class HookBackend:
             else:
                 r = None
         if r is not None:
-            r["name"] = self._name(r["agent"], sid, r["name"])
+            r["name"] = self._name(r["agent"], sid, r["name"], tid)
             return r
         e = sb.get(tid)
         if e is None:
@@ -8693,17 +8765,50 @@ class HookBackend:
                 "title": None, "turn": e["turn"]}
 
 
-# ---------------------------------------------------------------- agy acp (Agent Client Protocol)
+# ---------------------------------------------------------------- ACP (Agent Client Protocol): agy · Claude Code · Codex
 #
-# 폰에서 시작하거나 이어 말하는 agy 세션은 `agy acp --process-per-session`(stdio JSON-RPC 2.0, 한 줄에 메시지 하나)으로
-# 돌린다(agy 1.5.22 실측). 세션마다 자식 프로세스 하나: initialize → session/new(새 대화) 또는 session/load(기존 대화)
-# → session/prompt(턴이 끝나야 응답: stopReason end_turn|cancelled). 도구 권한은 에이전트가 session/request_permission
-# 요청으로 묻고, 우리는 그것을 훅 승인과 같은 붙잡기(HookHold)로 만들어 폰 카드로 보인다. 멈춤은 session/cancel 알림.
-# acp를 모르는 agy는 폴백하지 않는다(시작·이어 말하기가 agy_failed로 끝난다).
+# 폰에서 시작하거나 이어 말하는 agy 세션, 그리고 hc 없이(또는 설정 acp_agents로) 여는 Claude Code·Codex 세션은
+# ACP(stdio JSON-RPC 2.0, 한 줄에 메시지 하나)로 돌린다. 세션마다 자식 프로세스 하나(자기 프로세스 그룹):
+# initialize → session/new(새 대화) 또는 session/load(기존 대화) → session/prompt(턴이 끝나야 응답: stopReason
+# end_turn|cancelled…). 도구 권한은 에이전트가 session/request_permission 요청으로 묻고, 우리는 그것을 훅 승인과 같은
+# 붙잡기(HookHold)로 만들어 폰 카드로 보인다. 멈춤은 session/cancel 알림. 끌 때는 프로세스 그룹째 끈다(어댑터 node가
+# 띄운 claude·codex 손자 프로세스까지).
+#
+# 에이전트별 차이(ACP_AGENTS):
+#   에이전트 | 실행                                      | CLI 경로 환경          | 자식 환경에서 빼는 키(종량제 과금)  | 우회 모드 → 바꾸는 모드
+#   agy      | agy acp --process-per-session(agy 1.5.22) | -                      | -                                   | -
+#   claude   | claude-agent-acp(@agentclientprotocol/    | CLAUDE_CODE_EXECUTABLE | ANTHROPIC_API_KEY,                  | bypassPermissions → default
+#            |   claude-agent-acp 0.114.0, Apache-2.0)   |                        |   ANTHROPIC_AUTH_TOKEN              |
+#   codex    | codex-acp(@agentclientprotocol/codex-acp  | CODEX_PATH             | OPENAI_API_KEY, CODEX_API_KEY       | agent-full-access → agent
+#            |   2.13.0, Apache-2.0)                     |                        |                                     |
+# 어댑터 찾기: PATH와 에이전트 추가 폴더 → ~/.local/share/sheltie/acp/node_modules/.bin → 없으면 npm install을
+# 백그라운드로 한 번 돌린다(그동안 시작 요청은 400 installing). 권한 우회 플래그는 쓰지 않는다: 사용자 설정이 우회 모드로
+# 세션을 열면(실측: settings.json defaultMode bypassPermissions) session/set_mode로 묻는 모드로 바꾸고, 못 바꾸면 세션을 연다.
+# 세션 id는 에이전트 기록 id와 같다(실측 claude-agent-acp 0.114.0: ~/.claude/projects/*/<id>.jsonl, codex-acp 2.13.0:
+# sessions/**/rollout-*-<id>.jsonl) → 대화 보기·맥락 크기는 기존 기록 읽기를 그대로 쓴다. 어댑터가 띄운 claude는
+# CLAUDE_CODE_ENTRYPOINT=sdk-ts라 Sheltie 훅이 넘긴다(headless_claude). 그래도 훅이 오면 manages(tid)로 붙잡지 않는다.
+# acp를 모르는 agy는 폴백하지 않는다(agy_failed).
 AGY_ACP_INIT_SEC = 30        # initialize·session/new·session/load 응답을 기다리는 상한(초)
 AGY_ACP_IDLE_SEC = 1800      # 턴이 끝나고 이 시간 안 쓰면 프로세스를 끈다(다음 글은 session/load로 다시 연다)
 AGY_ACP_PERM_SEC = 1800      # 폰이 권한 요청에 이 시간 동안 답이 없으면 거절로 돌려준다(헤드리스라 터미널 대화상자가 없다)
 ACP_METHOD_NOT_FOUND = -32601
+ACP_KILL_GRACE = 3.0         # 그룹에 SIGTERM을 보내고 SIGKILL까지 기다리는 시간(초)
+ACP_INSTALL_SEC = 600        # 어댑터 npm install 상한(초)
+ACP_DIR = os.path.join(".local", "share", "sheltie", "acp")  # 홈 기준 어댑터 설치 폴더(npm --prefix)
+ACP_AGENTS = {
+    "agy": {"titles": AGY_HOOK_TITLES, "adapter": None, "exe_env": None, "drop_env": (), "safe_modes": {},
+            "fail": "agy_failed"},
+    "claude": {"titles": CLAUDE_HOOK_TITLES,
+               "adapter": ("@agentclientprotocol/claude-agent-acp", "0.114.0", "claude-agent-acp"),
+               "exe_env": "CLAUDE_CODE_EXECUTABLE", "drop_env": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+               "safe_modes": {"bypassPermissions": "default"}, "fail": "acp_failed"},
+    "codex": {"titles": {},  # codex-acp가 toolCall.title에 "Edit files"·명령 요약을 준다
+              "adapter": ("@agentclientprotocol/codex-acp", "2.13.0", "codex-acp"),
+              "exe_env": "CODEX_PATH", "drop_env": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+              "safe_modes": {"agent-full-access": "agent"}, "fail": "acp_failed"},
+}
+ACP_HC_AGENTS = ("claude", "codex")  # hc 경로도 있는 에이전트(설정 acp_agents나 hc가 없을 때 ACP)
+ACP_STATE_FILE = "acp_sessions.json"  # 설정 폴더: ACP로 연 세션 목록(서버를 다시 띄워도 목록·이어 말하기 유지)
 
 
 class AcpError(Exception):
@@ -8712,12 +8817,109 @@ class AcpError(Exception):
         self.code = code
 
 
-class AcpConn:
-    """agy acp 자식 프로세스 하나와의 JSON-RPC 연결. 읽기 스레드가 응답을 요청에 맞추고, 에이전트가 보낸 요청은
-    on_request(conn, msg)를 새 스레드에서 불러 그 결과로 응답한다. 알림(session/update 등)은 쓰지 않는다."""
+def acp_popen_kwargs():
+    """ACP 자식 프로세스는 자기 프로세스 그룹에서 띄운다: 끌 때 그룹째 끄면 어댑터가 띄운 손자 프로세스도 같이 끝난다."""
+    if IS_WINDOWS:
+        return {"creationflags": CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    return {"start_new_session": True}
 
-    def __init__(self, proc, on_request, on_close):
+
+def _ps_table(runner=None):
+    """지금 프로세스 표 {pid: (ppid, pgid)}(맥·리눅스 ps). 못 읽으면 {}."""
+    runner = runner or subprocess.run
+    try:
+        ps = next((p for p in ("/bin/ps", "/usr/bin/ps") if os.path.exists(p)), "ps")
+        r = runner([ps, "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for ln in (r.stdout or "").splitlines():
+        parts = ln.split()
+        if len(parts) == 3 and all(x.isdigit() for x in parts):
+            table[int(parts[0])] = (int(parts[1]), int(parts[2]))
+    return table
+
+
+def acp_tree(leader, pgid, table):
+    """ACP 자식이 만든 프로세스 전부 {pid: pgid}: 그룹 구성원(리더가 먼저 죽었어도)과 그 자손. Claude Code는 도구 명령을
+    자기 프로세스 그룹(zsh -c …)에서 돌리므로 그룹만 끄면 도구 명령이 고아로 남는다(실측 2.1.333)."""
+    kids = {}
+    for pid, (ppid, _g) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    roots = [leader] + [pid for pid, (_pp, g) in table.items() if g == pgid]
+    me = os.getpid()
+    out = {}
+    stack = list(roots)
+    while stack:
+        p = stack.pop()
+        if p in out or p == me or p not in table:
+            continue
+        out[p] = table[p][1]
+        stack.extend(kids.get(p, []))
+    return out
+
+
+def kill_process_group(proc, pgid=None, grace=None, tree=None):
+    """ACP 자식을 손자까지 끈다: 그룹과 자손(자기 그룹을 만든 도구 명령 포함)에 SIGTERM → grace초(기본
+    ACP_KILL_GRACE) 기다림 → 남은 것 SIGKILL. pgid는 띄울 때 적어 둔 그룹(리더가 먼저 죽어도 남은 구성원과 그 자손을
+    찾는다). tree는 미리 찍어 둔 acp_tree(stdin을 닫으면 자식이 바로 끝나 자손이 고아가 되기 전에 찍는다).
+    SIGKILL은 처음 본 것과 pid·그룹이 같은 프로세스에만 보낸다(pid 재사용). Windows는 taskkill /T."""
+    grace = ACP_KILL_GRACE if grace is None else grace
+    if IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=10,
+                           shell=False, **subprocess_kwargs())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        pgid = None
+    if pgid is None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(grace)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+        except OSError:
+            pass
+        return
+    if tree is None:
+        tree = acp_tree(proc.pid, pgid, _ps_table())
+    groups = {pgid} | set(tree.values())
+    groups.discard(os.getpgid(0))  # 서버 자신의 그룹은 건드리지 않는다
+    for g in groups:
+        try:
+            os.killpg(g, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        proc.wait(grace)
+    except Exception:  # noqa: BLE001
+        pass
+    now = _ps_table()
+    for pid, g in tree.items():
+        if now.get(pid, (None, None))[1] == g:
+            try:
+                os.kill(pid, signal.SIGKILL)  # SIGTERM을 무시했거나 아직 정리 중인 것
+            except OSError:
+                pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        proc.wait(1)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class AcpConn:
+    """ACP 자식 프로세스 하나와의 JSON-RPC 연결. 읽기 스레드가 응답을 요청에 맞추고, 에이전트가 보낸 요청은
+    on_request(conn, msg)를 새 스레드에서 불러 그 결과로 응답한다. 알림은 usage_update만 읽는다.
+    프로세스가 끝나거나 stdout이 끝나면 그룹에 남은 손자 프로세스까지 끄고 닫는다."""
+
+    def __init__(self, proc, on_request, on_close, pgid=None):
         self.proc = proc
+        self.pgid = pgid
         self.on_request = on_request
         self.on_close = on_close
         self.tid = None
@@ -8728,8 +8930,9 @@ class AcpConn:
         self._plock = threading.Lock()
         self._pending = {}
         self._next = 0
-        threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True).start()
-        threading.Thread(target=self._err_loop, name="agy-acp-err", daemon=True).start()
+        threading.Thread(target=self._read_loop, name="acp-read", daemon=True).start()
+        threading.Thread(target=self._err_loop, name="acp-err", daemon=True).start()
+        threading.Thread(target=self._wait_loop, name="acp-wait", daemon=True).start()
 
     def _write(self, obj):
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
@@ -8760,7 +8963,10 @@ class AcpConn:
                 self._pending.pop(rid, None)
         if "error" in box:
             e = box["error"] if isinstance(box["error"], dict) else {}
-            raise AcpError(str(e.get("message") or "error")[:200], e.get("code"))
+            data = e.get("data") if isinstance(e.get("data"), dict) else {}
+            # 어댑터는 실제 사유를 data.message에 둔다(codex-acp: "You've hit your usage limit…", 바깥은 Internal error)
+            msg = data.get("message") if isinstance(data.get("message"), str) and data["message"].strip() else None
+            raise AcpError(str(msg or e.get("message") or "error")[:300], e.get("code"))
         res = box.get("result")
         return res if isinstance(res, dict) else {}
 
@@ -8771,7 +8977,7 @@ class AcpConn:
         try:
             out = self.on_request(self, msg)
         except Exception:  # noqa: BLE001
-            log.warning("agy acp 요청 처리 오류 %s", msg.get("method"), exc_info=True)
+            log.warning("acp 요청 처리 오류 %s", msg.get("method"), exc_info=True)
             out = {"error": {"code": -32603, "message": "internal error"}}
         try:
             self._write(dict({"jsonrpc": "2.0", "id": msg.get("id")}, **out))
@@ -8791,7 +8997,7 @@ class AcpConn:
                     if msg["method"] == "session/update" and "id" not in msg:
                         self._on_update(msg.get("params"))
                     if "id" in msg:
-                        threading.Thread(target=self._answer, args=(msg,), name="agy-acp-req", daemon=True).start()
+                        threading.Thread(target=self._answer, args=(msg,), name="acp-req", daemon=True).start()
                     continue
                 with self._plock:
                     box = self._pending.get(msg.get("id"))
@@ -8804,7 +9010,15 @@ class AcpConn:
         except (OSError, ValueError):
             pass
         finally:
-            self._finish_close()
+            self.close()  # 프로세스가 끝났다: 그룹에 남은 손자까지 정리하고 닫힘 처리
+
+    def _wait_loop(self):
+        """프로세스가 끝나면 닫는다: 손자가 stdout을 물려받아 쥐고 있으면 읽기 스레드는 EOF를 못 본다."""
+        try:
+            self.proc.wait()
+        except Exception:  # noqa: BLE001
+            return
+        self.close()
 
     def _on_update(self, params):
         """session/update 알림 중 usage_update(used·size)만 최신값으로 둔다."""
@@ -8815,13 +9029,18 @@ class AcpConn:
         if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
             ok = isinstance(size, int) and not isinstance(size, bool) and size > 0
             self.usage = {"used": used, "size": size if ok else None}
+            meta = u.get("_meta") if isinstance(u.get("_meta"), dict) else {}
+            model = meta.get("_claude/model")
+            if ok and isinstance(model, str) and 0 < len(model) <= 128 and (
+                    model in CLAUDE_CONTEXT_SEEN or len(CLAUDE_CONTEXT_SEEN) < 50):
+                CLAUDE_CONTEXT_SEEN[model] = size
 
     def _err_loop(self):
         try:
             for raw in self.proc.stderr:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if line:
-                    log.debug("agy acp stderr: %s", line[:200])
+                    log.debug("acp stderr: %s", line[:200])
         except (OSError, ValueError):
             pass
 
@@ -8837,23 +9056,17 @@ class AcpConn:
         try:
             self.on_close(self)
         except Exception:  # noqa: BLE001
-            log.warning("agy acp 닫힘 처리 오류", exc_info=True)
+            log.warning("acp 닫힘 처리 오류", exc_info=True)
 
     def close(self):
-        """프로세스를 끈다(stdin 닫기 → terminate → kill)."""
+        """프로세스를 손자까지 끈다(자손 목록 찍기 → stdin 닫기 → SIGTERM → SIGKILL)."""
+        tree = acp_tree(self.proc.pid, self.pgid, _ps_table()) if self.pgid is not None else None
         try:
             if self.proc.stdin is not None:
                 self.proc.stdin.close()
         except (OSError, ValueError):
             pass
-        try:
-            self.proc.terminate()
-            try:
-                self.proc.wait(3)
-            except Exception:  # noqa: BLE001
-                self.proc.kill()
-        except OSError:
-            pass
+        kill_process_group(self.proc, self.pgid, tree=tree)
         self._finish_close()
 
 
@@ -8873,9 +9086,57 @@ def acp_outcome(options, result):
     return {"outcome": "selected", "optionId": oid} if oid else {"outcome": "cancelled"}
 
 
-class AgyAcp:
-    """폰이 연 agy 세션들의 ACP 연결. tid(훅 tid) → {conn, sid, cwd, busy, last, holds, cancel}.
-    conn이 None인 항목은 연결을 여는 중(session/load)이다."""
+def acp_tool_input(agent, tc):
+    """request_permission의 toolCall → 카드 본문용 tool_input. agy는 args(CommandLine·Path…)를 Claude 모양으로,
+    Claude는 rawInput 그대로(command·file_path·content), Codex는 rawInput·input에 locations(바꿀 파일)를 path로 더한다."""
+    if agent == "agy":
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else tc.get("rawInput")
+        return agy_tool_input(args)
+    raw = next((tc[k] for k in ("rawInput", "input", "args") if isinstance(tc.get(k), dict)), {})
+    inp = dict(raw)
+    locs = [loc.get("path") for loc in (tc.get("locations") or [])
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str)]
+    if locs and not any(k in inp for k in ("command", "file_path", "notebook_path", "path", "url")):
+        inp["path"] = "\n".join(locs[:20])
+    return inp
+
+
+def acp_find_transcript(agent, sid, home):
+    """ACP 세션 id → 에이전트 기록 파일(Claude ~/.claude/projects/*/<id>.jsonl, Codex rollout-*-<id>.jsonl). 없으면 None."""
+    if not isinstance(sid, str) or not AGY_CID_RE.match(sid):
+        return None
+    if agent == "claude":
+        pat = os.path.join(home, ".claude", "projects", "*", sid + ".jsonl")
+    elif agent == "codex":
+        pat = os.path.join(codex_sessions_dir(home), "*", "*", "*", "rollout-*-%s.jsonl" % sid)
+    else:
+        return None
+    for p in sorted(glob.glob(pat), reverse=True):
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        tp = hook_transcript_path(p, home)
+        if tp:
+            return tp
+    return None
+
+
+ACP_TITLE_MAX = 40
+
+
+def acp_title_from_prompt(text):
+    """첫 글 앞 40자(줄바꿈·공백은 한 칸으로, 넘치면 …). 빈 글이면 None."""
+    if not isinstance(text, str):
+        return None
+    t = " ".join(text.split())
+    if not t:
+        return None
+    return t[:ACP_TITLE_MAX].rstrip() + "…" if len(t) > ACP_TITLE_MAX else t
+
+
+class AcpManager:
+    """폰이 연 ACP 세션들. tid(훅 tid) → {agent, conn, sid, cwd, busy, last, holds, cancel, transcript}.
+    conn이 None이면 프로세스가 없다(여는 중이면 busy). 프로세스가 끝나도 항목은 남아 다음 글이 session/load로 다시 연다
+    (agy는 대화 DB로도 다시 찾는다). 훅 세션 목록에서 빠진 항목은 reap이 지운다."""
 
     def __init__(self, app, clock=time.monotonic):
         self.app = app
@@ -8884,26 +9145,74 @@ class AgyAcp:
         self.sessions = {}
         self.idle_sec = AGY_ACP_IDLE_SEC
         self.perm_sec = AGY_ACP_PERM_SEC
+        self.acp_dir = None  # None이면 <홈>/.local/share/sheltie/acp
+        self.installing = set()
+        self.npm_run = subprocess.run
+        self.state_path = None  # acp_sessions.json(None이면 저장하지 않는다)
+        self.wall = time.time
+        self._save_lock = threading.Lock()
 
     # --- 조회
     def manages(self, tid):
-        """이 세션의 도구 승인은 ACP가 묻는다(훅 승인 붙잡기를 만들지 않는다)."""
+        """이 세션의 도구 승인은 ACP가 묻는다(훅 승인 붙잡기를 만들지 않는다): 프로세스가 살아 있거나 여는 중."""
         with self.lock:
             s = self.sessions.get(tid)
-            return bool(s and (s["conn"] is None or not s["conn"].closed.is_set()))
+            return bool(s and (s["busy"] or (s["conn"] is not None and not s["conn"].closed.is_set())))
 
     def busy(self, tid):
         with self.lock:
             s = self.sessions.get(tid)
             return bool(s and s["busy"])
 
+    def target(self, tid):
+        """ACP로 연 Claude Code·Codex 세션이면 (agent, session_id, cwd), 아니면 None(agy는 agy_target이 찾는다)."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None or s.get("agent", "agy") == "agy":
+                return None
+            return s["agent"], s["sid"], s["cwd"]
+
     def context(self, tid):
         """살아 있는 연결이 마지막으로 알린 맥락 사용량 {used,size,agent} 또는 None."""
         with self.lock:
             s = self.sessions.get(tid)
             conn = s.get("conn") if s else None
+            agent = s.get("agent", "agy") if s else None
         u = getattr(conn, "usage", None) if conn is not None else None
-        return {"used": u["used"], "size": u["size"], "agent": "agy"} if u else None
+        return {"used": u["used"], "size": u["size"], "agent": agent} if u else None
+
+    def title(self, tid):
+        """첫 글로 정한 세션 제목 또는 None."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            return s.get("title") if s else None
+
+    def _set_title(self, tid, text):
+        """제목이 아직 없으면 글 앞부분으로 정한다(저장은 부른 쪽이 한다)."""
+        t = acp_title_from_prompt(text)
+        if not t:
+            return
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is not None and not s.get("title"):
+                s["title"] = t
+
+    def transcript_path(self, tid):
+        """ACP로 연 Claude Code·Codex 세션의 기록 파일(처음 찾으면 기억한다). 아직 없으면 None."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            if s is None or s.get("agent", "agy") == "agy":
+                return None
+            if s.get("transcript"):
+                return s["transcript"]
+            agent, sid = s["agent"], s["sid"]
+        p = acp_find_transcript(agent, sid, self.app.home)
+        if p:
+            with self.lock:
+                s = self.sessions.get(tid)
+                if s is not None:
+                    s["transcript"] = p
+        return p
 
     def _live(self, tid):
         with self.lock:
@@ -8912,15 +9221,72 @@ class AgyAcp:
                 return s["conn"]
         return None
 
+    # --- 실행 명령
+    def _dir(self):
+        return self.acp_dir or os.path.join(self.app.home, ACP_DIR)
+
+    def launch(self, agent):
+        """에이전트를 ACP로 띄울 (argv, env). env None이면 서버 환경 그대로. 400: not_installed(CLI·어댑터·npm 없음),
+        installing(어댑터를 설치하는 중)."""
+        cat = self.app.agent_catalog
+        if agent == "agy":
+            exe = cat.executable("agy")
+            if not exe:
+                raise ApiError(400, "not_installed")
+            return [exe, "acp", "--process-per-session"], None
+        spec = ACP_AGENTS[agent]
+        cli = cat.executable(agent)
+        if not cli:
+            raise ApiError(400, "not_installed")
+        dirs = agent_search_dirs(self.app.home, cat.path_env, cat.extra_dirs)
+        _pkg, _ver, binname = spec["adapter"]
+        adapter = (find_executable(binname, dirs)
+                   or find_executable(binname, [os.path.join(self._dir(), "node_modules", ".bin")]))
+        if adapter is None:
+            self._install(agent, dirs)  # 언제나 ApiError
+        env = acp_child_env(spec, cli, find_executable("node", dirs))
+        return [adapter], env
+
+    def _install(self, agent, dirs):
+        """어댑터를 npm으로 받는다(백그라운드, 에이전트마다 한 번에 하나). 끝나면 다음 시작 요청이 찾는다."""
+        pkg, ver, _bin = ACP_AGENTS[agent]["adapter"]
+        npm = find_executable("npm", dirs)
+        if npm is None:
+            raise ApiError(400, "not_installed", detail="npm")
+        with self.lock:
+            if agent in self.installing:
+                raise ApiError(400, "installing")
+            self.installing.add(agent)
+        node = find_executable("node", dirs)
+        argv = [npm, "install", "--prefix", self._dir(), "--no-audit", "--no-fund", "%s@%s" % (pkg, ver)]
+
+        def run():
+            try:
+                os.makedirs(self._dir(), exist_ok=True)
+                r = self.npm_run(argv, capture_output=True, text=True, timeout=ACP_INSTALL_SEC, shell=False,
+                                 env=acp_child_env({"drop_env": ()}, None, node), **subprocess_kwargs(text=True))
+                if r.returncode != 0:
+                    log.warning("acp 어댑터 설치 실패 %s: %s", pkg, (r.stderr or r.stdout or "")[-300:])
+                else:
+                    log.info("acp 어댑터 설치 %s@%s", pkg, ver)
+            except (OSError, subprocess.SubprocessError) as e:
+                log.warning("acp 어댑터 설치 실패 %s: %s", pkg, e)
+            finally:
+                with self.lock:
+                    self.installing.discard(agent)
+        threading.Thread(target=run, name="acp-install", daemon=True).start()
+        log.info("acp 어댑터 설치 시작 %s@%s → %s", pkg, ver, self._dir())
+        raise ApiError(400, "installing")
+
     # --- 연결
-    def _open(self, exe, cwd):
-        argv = [exe, "acp", "--process-per-session"]
+    def _open(self, launch, cwd):
+        argv, env = launch
         try:
-            proc = self.app._agy_popen(argv, cwd=cwd, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = self.app._agy_popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, **acp_popen_kwargs())
         except OSError as e:
             raise AcpError("spawn failed: %s" % str(e)[:150])
-        conn = AcpConn(proc, self._on_request, self._on_close)
+        conn = AcpConn(proc, self._on_request, self._on_close, pgid=None if IS_WINDOWS else proc.pid)
         try:
             conn.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}, timeout=AGY_ACP_INIT_SEC)
@@ -8929,86 +9295,104 @@ class AgyAcp:
             raise
         return conn
 
-    def _register(self, tid, sid, cwd, conn):
+    def _safe_mode(self, agent, conn, sid, res):
+        """세션이 권한 우회 모드로 열렸으면(사용자 설정의 기본 모드) 묻는 모드로 바꾼다. 못 바꾸면 AcpError(세션을 안 쓴다)."""
+        modes = res.get("modes") if isinstance(res.get("modes"), dict) else {}
+        cur = modes.get("currentModeId")
+        safe = ACP_AGENTS[agent]["safe_modes"]
+        to = safe.get(cur)
+        if cur is None and safe:  # 응답에 모드가 없으면(session/load 등) 우회 모드인지 모르니 묻는 모드로 맞춘다
+            to = next(iter(safe.values()))
+        if to:
+            conn.request("session/set_mode", {"sessionId": sid, "modeId": to}, timeout=AGY_ACP_INIT_SEC)
+            log.info("acp 권한 모드 %s → %s (%s)", cur, to, agent)
+
+    def _register(self, tid, agent, sid, cwd, conn):
         conn.tid, conn.sid = tid, sid
         with self.lock:
-            s = self.sessions.setdefault(tid, {"holds": [], "cancel": False})
-            s.update(conn=conn, sid=sid, cwd=cwd, busy=True, last=self.clock())
+            s = self.sessions.setdefault(tid, {"holds": [], "cancel": False, "transcript": None})
+            s.update(agent=agent, conn=conn, sid=sid, cwd=cwd, busy=True, last=self.clock(), wall=self.wall())
 
     def _on_close(self, conn):
         holds = []
         with self.lock:
-            for tid, s in list(self.sessions.items()):
+            for s in self.sessions.values():
                 if s["conn"] is conn:
                     holds = list(s["holds"])
-                    del self.sessions[tid]
+                    s["holds"] = []
+                    s["conn"] = None
         for h in holds:
             self.app.hooks.finish(h, "gone")
 
     # --- 시작·이어 말하기·멈춤
-    def start(self, exe, cwd, prompt):
+    def start(self, agent, launch, cwd, prompt):
         """새 대화: 연결·session/new까지 하고 tid를 돌려준다. 첫 prompt는 백그라운드로 돈다."""
         conn = None
         try:
-            conn = self._open(exe, cwd)
+            conn = self._open(launch, cwd)
             res = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=AGY_ACP_INIT_SEC)
             sid = res.get("sessionId")
             tid = hook_session_tid(sid) if isinstance(sid, str) and AGY_CID_RE.match(sid) else None
             if not tid:
                 raise AcpError("no sessionId")
+            self._safe_mode(agent, conn, sid, res)
         except AcpError as e:
             if conn is not None:
                 conn.close()
-            raise ApiError(502, "agy_failed", detail=str(e)[:200])
+            raise ApiError(502, ACP_AGENTS[agent]["fail"], detail=str(e)[:200])
         app = self.app
-        self._register(tid, sid, cwd, conn)
-        app.hooks.touch(tid, "agy", {"session_id": sid, "cwd": cwd}, app.home)
+        self._register(tid, agent, sid, cwd, conn)
+        self._set_title(tid, prompt)
+        app.hooks.touch(tid, agent, {"session_id": sid, "cwd": cwd}, app.home)
+        self.save()
         app.hooks.claim_agy_turn(tid)
         app.tracker.arm_done(tid)
         app._hook_observe(tid)
-        threading.Thread(target=self._turn, args=(tid, conn, sid, prompt), name="agy-acp-turn", daemon=True).start()
+        threading.Thread(target=self._turn, args=(tid, conn, sid, prompt), name="acp-turn", daemon=True).start()
         return tid
 
-    def send(self, tid, exe, sid, cwd, text):
-        """이어 말하기(begin_agy_send로 working을 이미 잠갔다): 살아 있는 연결이면 그 세션에, 아니면 새 프로세스에서
-        session/load로 연 뒤 prompt. 오래 걸리니 백그라운드."""
+    def send(self, tid, agent, launch, sid, cwd, text):
+        """이어 말하기(begin_agy_send·begin_acp_send로 working을 이미 잠갔다): 살아 있는 연결이면 그 세션에, 아니면 새
+        프로세스에서 session/load로 연 뒤 prompt. 오래 걸리니 백그라운드."""
         with self.lock:
             s = self.sessions.get(tid)
             if s is None:
-                self.sessions[tid] = {"conn": None, "sid": sid, "cwd": cwd, "busy": True, "last": self.clock(),
-                                      "holds": [], "cancel": False}
+                self.sessions[tid] = {"agent": agent, "conn": None, "sid": sid, "cwd": cwd, "busy": True,
+                                      "last": self.clock(), "wall": self.wall(), "holds": [], "cancel": False,
+                                      "transcript": None, "title": None}
             else:
                 s["busy"] = True
                 s["cancel"] = False
+        self._set_title(tid, text)  # 제목이 없던 옛 항목은 이어 말한 첫 글로
         self.app.tracker.arm_done(tid)
-        threading.Thread(target=self._send_bg, args=(tid, exe, sid, cwd, text), name="agy-acp-send",
+        threading.Thread(target=self._send_bg, args=(tid, agent, launch, sid, cwd, text), name="acp-send",
                          daemon=True).start()
 
-    def _send_bg(self, tid, exe, sid, cwd, text):
+    def _send_bg(self, tid, agent, launch, sid, cwd, text):
         conn = self._live(tid)
         if conn is None:
             try:
-                conn = self._open(exe, cwd)
+                conn = self._open(launch, cwd)
                 params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
                 try:
-                    conn.request("session/load", params, timeout=AGY_ACP_INIT_SEC)
+                    res = conn.request("session/load", params, timeout=AGY_ACP_INIT_SEC)
                 except AcpError as e:
                     if e.code is None:  # 끊김·시간 초과는 다른 방법도 소용없다
                         raise
-                    conn.request("session/resume", params, timeout=AGY_ACP_INIT_SEC)
-                self._register(tid, sid, cwd, conn)
+                    res = conn.request("session/resume", params, timeout=AGY_ACP_INIT_SEC)
+                self._safe_mode(agent, conn, sid, res)
+                self._register(tid, agent, sid, cwd, conn)
             except AcpError as e:
-                log.warning("agy acp 열기 실패 %s: %s", tid, e)
+                log.warning("acp 열기 실패 %s: %s", tid, e)
                 if conn is not None:
                     conn.close()
-                with self.lock:
-                    self.sessions.pop(tid, None)
-                self._end_turn(tid, None)
+                self._end_turn(tid, None, error=str(e))
                 return
         self._turn(tid, conn, sid, text)
 
     def _turn(self, tid, conn, sid, text):
         stop = None
+        error = None
         with self.lock:
             s = self.sessions.get(tid)
             skip = bool(s and s.get("cancel"))
@@ -9019,11 +9403,18 @@ class AgyAcp:
                 res = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
                 stop = res.get("stopReason")
         except AcpError as e:
-            log.warning("agy acp 턴 오류 %s: %s", tid, e)
-        self._end_turn(tid, stop)
+            log.warning("acp 턴 오류 %s: %s", tid, e)
+            with self.lock:
+                s = self.sessions.get(tid)
+                cancelled = bool(s and s.get("cancel"))
+            if not cancelled and str(e) not in ("closed", "connection closed"):
+                error = str(e)
+        self._end_turn(tid, stop, error=error)
 
-    def _end_turn(self, tid, stop):
-        """턴 끝(응답·오류·취소): 남은 승인 카드를 치우고 working이면 done으로 덮는다(취소는 끝남 알림을 내지 않는다)."""
+    def _end_turn(self, tid, stop, error=None):
+        """턴 끝(응답·오류·취소): 남은 승인 카드를 치우고 working이면 done으로 덮는다(취소는 끝남 알림을 내지 않는다).
+        오류(prompt 오류 응답, Codex 기록의 턴 오류)는 done 상태 문구로 한 줄 보인다."""
+        agent = sid = cwd = None
         with self.lock:
             s = self.sessions.get(tid)
             holds = []
@@ -9031,15 +9422,30 @@ class AgyAcp:
                 s["busy"] = False
                 s["cancel"] = False
                 s["last"] = self.clock()
+                s["wall"] = self.wall()
                 holds = list(s["holds"])
+                agent, sid, cwd = s.get("agent", "agy"), s.get("sid"), s.get("cwd")
         for h in holds:
             self.app.hooks.finish(h, "gone")
+        if agent in ACP_HC_AGENTS:
+            # 훅이 없는(어댑터가 띄운 claude는 훅을 넘긴다) 세션도 24시간 안 쓴 세션 정리에 걸리지 않게 본 시각을 갱신한다
+            body = {"session_id": sid, "cwd": cwd}
+            tp = self.transcript_path(tid)
+            if tp:
+                body["transcript_path"] = tp
+            self.app.hooks.touch(tid, agent, body, self.app.home)
+        if error is None and agent == "codex" and stop != "cancelled":
+            tp = self.transcript_path(tid)
+            error = codex_turn_error(tp) if tp else None  # codex-acp는 모델 미지원도 end_turn으로 끝낸다(실측 2.13.0)
         if stop == "cancelled":
             with self.app.tracker.lock:
                 self.app.tracker.done_armed[tid] = False
         self.app.hooks.end_agy_send(tid, reset_done=True)
+        if error:
+            self.app.hooks.set_done_msg(tid, "error: " + error)
         self.app._hook_observe(tid)
-        log.info("agy acp 턴 끝 %s (%s)", tid, stop or "오류")
+        self.save()
+        log.info("acp 턴 끝 %s (%s)%s", tid, stop or "오류", (": " + error[:200]) if error else "")
 
     def cancel(self, tid):
         """진행 중인 턴을 멈춘다(session/cancel). 멈출 턴이 없으면 False."""
@@ -9056,7 +9462,7 @@ class AgyAcp:
                 conn.notify("session/cancel", {"sessionId": sid})
             except AcpError:
                 pass
-        log.info("agy acp 취소 %s", tid)
+        log.info("acp 취소 %s", tid)
         return True
 
     # --- 에이전트가 보낸 요청: 도구 권한
@@ -9068,20 +9474,22 @@ class AgyAcp:
     def _permission(self, conn, params):
         tid = conn.tid
         app = self.app
+        with self.lock:
+            s = self.sessions.get(tid)
+            agent = s.get("agent", "agy") if s else "agy"
         tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
         tool = next((tc[k] for k in ("name", "title", "kind") if isinstance(tc.get(k), str) and tc[k]), "tool")
-        args = tc.get("args") if isinstance(tc.get("args"), dict) else tc.get("rawInput")
         title = tc.get("title") if isinstance(tc.get("title"), str) else None
-        hold = acp_permission_hold(tool, agy_tool_input(args), options, title)
+        hold = acp_permission_hold(tool, acp_tool_input(agent, tc), options, title, agent=agent)
         with self.lock:
             s = self.sessions.get(tid)
-            if s is None or s.get("cancel"):
+            if s is None or s.get("cancel") or s["conn"] is not conn:
                 return {"outcome": "cancelled"}
             s["holds"].append(hold)
         if app.hooks.add_hold(tid, hold):
             app._hook_observe(tid)
-        log.info("agy acp 승인 붙잡기 %s %s", tid, tool)
+        log.info("acp 승인 붙잡기 %s %s", tid, tool)
         end = self.clock() + self.perm_sec
         timed_out = False
         while not hold.event.wait(HOOK_POLL):
@@ -9106,23 +9514,123 @@ class AgyAcp:
 
     # --- 정리
     def reap(self):
-        """턴이 끝나고 idle_sec 넘게 안 쓴 연결의 프로세스를 끈다(세션은 목록에 남고 다음 글이 session/load로 연다)."""
+        """턴이 끝나고 idle_sec 넘게 안 쓴 연결의 프로세스를 끈다(세션은 목록에 남고 다음 글이 session/load로 연다).
+        프로세스가 없고 훅 세션 목록에서도 빠진 항목은 지운다."""
         now = self.clock()
         stale = []
         with self.lock:
+            idle = [(t, s) for t, s in self.sessions.items() if s["conn"] is None and not s["busy"] and not s["holds"]]
             for s in self.sessions.values():
                 if s["conn"] is not None and not s["busy"] and not s["holds"] and now - s["last"] >= self.idle_sec:
                     stale.append(s["conn"])
         for conn in stale:
-            log.info("agy acp 유휴 정리 %s", conn.tid)
+            log.info("acp 유휴 정리 %s", conn.tid)
             conn.close()
+        gone = [t for t, _s in idle if not self.app.hooks.has(t)]
+        if gone:
+            with self.lock:
+                for t in gone:
+                    s = self.sessions.get(t)
+                    if s is not None and s["conn"] is None and not s["busy"] and not s["holds"]:
+                        del self.sessions[t]
+            self.save()
         return len(stale)
+
+    # --- 저장·복원(acp_sessions.json): 서버를 다시 띄워도 목록에 남고 다음 글이 session/load로 이어진다
+    def save(self):
+        """세션 등록(tid, agent, session_id, cwd, 제목, 마지막 시각)과 배운 Claude 맥락 창을 원자적으로 쓴다."""
+        if not self.state_path:
+            return
+        with self.lock:
+            out = {t: {"agent": s.get("agent", "agy"), "session_id": s["sid"], "cwd": s["cwd"],
+                       "last": s.get("wall") or self.wall(), "title": s.get("title")}
+                   for t, s in self.sessions.items() if s.get("sid") and s.get("cwd")}
+        data = {"version": 1, "sessions": out, "claude_windows": dict(CLAUDE_CONTEXT_SEEN)}
+        with self._save_lock:
+            try:
+                write_private(self.state_path, data)
+            except OSError as e:
+                log.warning("acp 세션 목록 저장 실패: %s", e)
+
+    def restore(self):
+        """저장된 세션을 프로세스 없이(conn None) 되살리고 훅 세션 목록에 다시 올린다. 깨진 파일·이상한 항목은 무시하고,
+        목록 정리 기준(HOOK_STALE_SEC)보다 오래된 항목은 버린다. 반환: 되살린 수."""
+        if not self.state_path:
+            return 0
+        try:
+            with open(self.state_path, "rb") as f:
+                data = json.loads(f.read(1 << 20).decode("utf-8"))
+            sessions = data.get("sessions") if isinstance(data, dict) else None
+            if not isinstance(sessions, dict):
+                raise ValueError("no sessions")
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            log.warning("acp 세션 목록을 못 읽음(새로 시작): %s", e)
+            self.save()
+            return 0
+        wins = data.get("claude_windows")
+        if isinstance(wins, dict):
+            for m, v in list(wins.items())[:50]:
+                if isinstance(m, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                    CLAUDE_CONTEXT_SEEN.setdefault(m, v)
+        now = self.wall()
+        app = self.app
+        n = 0
+        for tid, e in sessions.items():
+            if not isinstance(e, dict):
+                continue
+            agent, sid, cwd, last = e.get("agent"), e.get("session_id"), e.get("cwd"), e.get("last")
+            title = e.get("title") if isinstance(e.get("title"), str) and e["title"].strip() else None
+            if title and isinstance(cwd, str) and title == (os.path.basename(cwd.rstrip("/\\")) or cwd):
+                title = None  # 옛 파일은 폴더 이름을 제목으로 적었다
+            if (agent not in ACP_AGENTS or not isinstance(sid, str) or not AGY_CID_RE.match(sid)
+                    or hook_session_tid(sid) != tid or not isinstance(cwd, str) or not is_abs_path(cwd)
+                    or not os.path.isdir(cwd) or not isinstance(last, (int, float)) or isinstance(last, bool)
+                    or now - last > HOOK_STALE_SEC):
+                continue
+            with self.lock:
+                if tid in self.sessions:
+                    continue
+                self.sessions[tid] = {"agent": agent, "conn": None, "sid": sid, "cwd": cwd, "busy": False,
+                                      "last": self.clock(), "wall": last, "holds": [], "cancel": False,
+                                      "transcript": None, "title": title}
+            body = {"session_id": sid, "cwd": cwd}
+            tp = self.transcript_path(tid)
+            if tp:
+                body["transcript_path"] = tp
+            app.hooks.touch(tid, agent, body, app.home)
+            with app.hooks.lock:
+                hs = app.hooks.sessions.get(tid)
+                if hs is not None:
+                    hs["seen"] = last  # 목록 정리는 원래 마지막 시각 기준
+            n += 1
+        if n:
+            log.info("acp 세션 %d개 되살림", n)
+        self.save()  # 오래된·이상한 항목을 뺀 목록으로 다시 쓴다
+        return n
 
     def shutdown(self):
         with self.lock:
             conns = [s["conn"] for s in self.sessions.values() if s["conn"] is not None]
         for conn in conns:
             conn.close()
+
+
+AgyAcp = AcpManager  # 옛 이름(agy만 다루던 때)
+
+
+def acp_child_env(spec, cli, node):
+    """ACP 자식 환경: 서버 환경에서 종량제 API 키를 빼고(구독 로그인을 쓴다), CLI 경로 환경을 넣고, node 폴더를 PATH
+    앞에 둔다(launchd 서버의 PATH에는 Homebrew가 없을 수 있다: 어댑터는 `#!/usr/bin/env node`)."""
+    env = dict(os.environ)
+    for k in spec.get("drop_env", ()):
+        env.pop(k, None)
+    if cli and spec.get("exe_env"):
+        env[spec["exe_env"]] = cli
+    if node:
+        env["PATH"] = os.path.dirname(node) + os.pathsep + env.get("PATH", "")
+    return env
 
 
 class MultiBackend:
@@ -9634,6 +10142,7 @@ class App:
             server=server_tag(cfg.get("token")), later=lambda sec, fn: self._later(sec, fn))
         self.branches = BranchCache()
         self.agent_catalog = AgentCatalog(self.home)
+        self.roles = RoleStore(os.path.join(cfg["_dir"], ROLES_FILE) if cfg.get("_dir") else None)
         self._refresh_lock = threading.Lock()
         self._term_locks = {}
         self._term_locks_guard = threading.Lock()
@@ -9641,8 +10150,15 @@ class App:
         self._screen_waiters = 0
         self._pending = []
         self._detected = None
-        self._agy_popen = subprocess.Popen
-        self.agy_acp = AgyAcp(self)
+        self._agy_popen = subprocess.Popen  # ACP 자식 프로세스(agy·Claude Code·Codex)를 띄우는 함수
+        self.acp = AcpManager(self)
+        self.agy_acp = self.acp  # 옛 이름
+        self.acp.state_path = os.path.join(cfg["_dir"], ACP_STATE_FILE) if cfg.get("_dir") else None
+        self.hooks.acp_titles = self.acp.title
+        try:
+            self.acp.restore()
+        except Exception:  # noqa: BLE001 - 목록 복원 실패가 서버 시작을 막지 않는다
+            log.exception("acp 세션 목록 복원 오류")
         self.stop = threading.Event()
 
     def _notify(self, payload):
@@ -10099,9 +10615,9 @@ class App:
             except Exception:  # noqa: BLE001
                 log.exception("다시 알림 오류")
             try:
-                self.agy_acp.reap()
+                self.acp.reap()
             except Exception:  # noqa: BLE001
-                log.exception("agy acp 정리 오류")
+                log.exception("acp 정리 오류")
 
     # --- 훅 세션
     def hook_event(self, agent, body, alive=lambda: True):
@@ -10183,6 +10699,9 @@ class App:
                     self._hook_observe(tid)
             return None
         tool = body.get("tool_name")
+        if ev in ("PermissionRequest", "PreToolUse") and agent != "agy" and self.acp.manages(tid):
+            # ACP로 연 세션: 도구 승인은 session/request_permission이 묻는다. 훅까지 붙잡으면 카드가 두 번 뜬다.
+            return {}
         if ev == "PermissionRequest":
             if tool in HOOK_HOLD_TOOLS:
                 return {}  # 질문·계획은 PreToolUse가 붙잡는다
@@ -10192,7 +10711,7 @@ class App:
         if ev == "PreToolUse":
             hold = None
             if agent == "agy":
-                if tool not in AGY_HOLD_TOOLS or self.agy_acp.manages(tid):
+                if tool not in AGY_HOLD_TOOLS or self.acp.manages(tid):
                     return None  # 출력 없음 = 허용(`{}`는 거부다). ACP 세션의 승인은 session/request_permission이 묻는다
                 res = self._hook_hold(tid, hook_permission_hold(agent, body), alive)
                 return res if res != {} else {"decision": "ask"}  # 붙잡지 못했다: agy의 평소 승인 흐름
@@ -10220,6 +10739,8 @@ class App:
             raise ApiError(400, "bad_hook")
         if self.hooks.has(tid) and self.hooks.get(tid)["agent"] != agent:
             raise ApiError(409, "agent_mismatch")
+        if self.acp.manages(tid):
+            return {"end": "acp"}  # 폰 글은 ACP session/prompt로 간다: 깨우기 대기자는 필요 없다
         if self.hooks.touch(tid, agent, body, self.home):
             self._hook_observe(tid)  # 서버가 다시 뜬 뒤 처음 보는 세션: 기준선(idle)
         w = self.hooks.attach_waiter(tid, hook_wait_stamp(body))
@@ -10390,7 +10911,7 @@ class App:
             elif hold.kind == "question":
                 raise ApiError(409, "needs_manual", prompt=p)
             elif action == "always":
-                if not hold.always_perms or hold.agent not in HOOK_ALWAYS_AGENTS:
+                if not hold.always_perms or (hold.agent not in HOOK_ALWAYS_AGENTS and not hold.acp):
                     raise ApiError(409, "no_always", prompt=p)
                 result = hold.allow(perms=hold.always_perms)
             elif hold.kind == "plan":
@@ -10449,7 +10970,7 @@ class App:
                 if oi == p.get("reject_index"):
                     result = hold.deny()
                 elif oi == p.get("always_index"):
-                    if not hold.always_perms or hold.agent not in HOOK_ALWAYS_AGENTS:
+                    if not hold.always_perms or (hold.agent not in HOOK_ALWAYS_AGENTS and not hold.acp):
                         raise ApiError(409, "no_always", prompt=p)
                     result = hold.allow(perms=hold.always_perms)
                 else:
@@ -10491,6 +11012,8 @@ class App:
         tp = hook_transcript_path(path, self.home)
         if tp is None and agent == "agy":
             tp = agy_transcript_path(sid, self.home)
+        elif tp is None:
+            tp = self.acp.transcript_path(tid)  # ACP로 연 Claude Code·Codex(훅이 transcript_path를 주지 않았다)
         return sid, tp, False
 
     def _hook_preview(self, tid):
@@ -10573,8 +11096,8 @@ class App:
                                        else terminal_preview(info, self.home, self.runner))
             if self.hooks.has(tid):
                 item["caps"] = ["send"] if self._hook_can_send(tid) else []
-                if self.agy_acp.busy(tid):
-                    item["caps"].append("cancel")  # 폰 멈춤 버튼: agy ACP 턴이 진행 중일 때만
+                if self.acp.busy(tid):
+                    item["caps"].append("cancel")  # 폰 멈춤 버튼: ACP 턴(agy·Claude Code·Codex)이 진행 중일 때만
             else:
                 item["caps"] = list(HOOK_CAPS)
             out.append(item)
@@ -10855,10 +11378,11 @@ class App:
     def _context(self, tid, agent, path):
         """맥락 크기 {used,size,agent} 또는 None. 읽기 실패가 대화 응답을 깨지 않는다."""
         try:
-            if agent == "agy":
-                return self.agy_acp.context(tid)
-            if not path or agent not in ("claude", "codex"):
+            if agent not in ("agy", "claude", "codex"):
                 return None
+            live = self.acp.context(tid)  # ACP 세션: 어댑터가 알린 usage_update가 파일 계산보다 맞다
+            if live is not None or agent == "agy" or not path:
+                return live
             return claude_context(path, self.home) if agent == "claude" else codex_context(path)
         except Exception:  # noqa: BLE001
             log.debug("맥락 크기 읽기 실패 %s", tid, exc_info=True)
@@ -10950,6 +11474,16 @@ class App:
         return rel_to_home(os.path.realpath(cwd), self.home)
 
     def api_agents(self, body):
+        role = body.get("role")
+        if role is not None and role not in AGENT_ROLES:
+            raise ApiError(400, "bad_role")
+        agent = body.get("agent")
+        res = self._start_agent(body)  # 시작에 실패하면 여기서 예외: 역할은 저장하지 않는다
+        if role is not None:
+            self.roles.set(role, "claude" if agent is None else agent)
+        return res
+
+    def _start_agent(self, body):
         p = resolve_home_path(body.get("path", ""), self.home)
         prompt = body.get("prompt")
         if prompt is not None:
@@ -10961,17 +11495,12 @@ class App:
         if agent is None or agent == "claude":
             agent_id = "claude"
         elif agent == "agy":
-            exe = self.agent_catalog.executable("agy")
-            if not exe:
-                raise ApiError(400, "not_installed")
-            if not prompt:
-                raise ApiError(400, "prompt_required")
-            tid = self.agy_acp.start(exe, p, prompt)
-            log.info("새 에이전트 %s (agy)", tid)
-            return {"id": tid}
+            return self._acp_start("agy", p, prompt)
         else:
             agent_id = agent
             argv = self.agent_catalog.launch_argv(agent_id, prompt)  # 400: unknown_agent·not_installed·prompt_unsupported
+        if agent_id in ACP_HC_AGENTS and (agent_id in self._acp_config() or not self._hc_available()):
+            return self._acp_start(agent_id, p, prompt)
         try:
             if agent_id == "claude":
                 r = (self.hc.run_claude(p, prompt, exe=self.agent_catalog.executable("claude"))
@@ -10979,6 +11508,10 @@ class App:
             else:
                 r = self.hc.run_agent(p, argv)
         except HcError as e:
+            if agent_id in ACP_HC_AGENTS and prompt and "timeout" not in str(e):
+                # hc를 부를 수 없다(꺼짐·실행 실패): ACP로 연다. 시간 초과는 hc가 이미 띄웠을 수 있어 넘기지 않는다
+                log.warning("hc 실패, ACP로 시작 (%s): %s", agent_id, str(e)[:200])
+                return self._acp_start(agent_id, p, prompt)
             raise ApiError(502, "hc_failed", detail=str(e)[:200])
         addr = (r or {}).get("address")
         if not isinstance(addr, str) or not ID_RE.match(addr):
@@ -10986,8 +11519,41 @@ class App:
         log.info("새 에이전트 %s (%s)", addr, agent_id)
         return {"id": addr}
 
+    def _acp_config(self):
+        """설정 acp_agents(예 ["claude","codex"]): hc가 있어도 ACP로 여는 에이전트."""
+        v = self.cfg.get("acp_agents")
+        return [a for a in v if a in ACP_HC_AGENTS] if isinstance(v, list) else []
+
+    def _hc_available(self):
+        """hc로 새 터미널을 띄울 수 있는가(MultiBackend: hc_path 실행 가능). hc_enabled가 없는 가짜 hc는 있다고 본다."""
+        check = getattr(self.hc, "hc_enabled", None)
+        return True if check is None else bool(check())
+
+    def _acp_start(self, agent, path, prompt):
+        """ACP로 새 세션(agy·Claude Code·Codex). ACP는 첫 지시가 있어야 턴을 시작한다(지시가 없으면 어댑터 설치도
+        시작하지 않는다)."""
+        if not prompt:
+            raise ApiError(400, "prompt_required")
+        launch = self.acp.launch(agent)  # 400: not_installed·installing
+        tid = self.acp.start(agent, launch, path, prompt)
+        log.info("새 에이전트 %s (%s, acp)", tid, agent)
+        return {"id": tid}
+
     def api_agent_catalog(self):
-        return {"agents": self.agent_catalog.entries()}
+        """에이전트 목록 + 구독 한도(이미 캐시된 값만: 외부 명령·네트워크를 부르지 않는다) + 역할별 마지막 에이전트."""
+        subs = usage_subscriptions_cached()
+        warm_subscriptions()  # 캐시가 비었거나 낡았으면 뒤에서 채운다: 다음 catalog부터 한도가 보인다
+        roles = self.roles.get()
+        agents = self.agent_catalog.entries()
+        for a in agents:
+            a["limit"] = agent_limit(a["id"], subs)
+        order = [roles[r] for r in AGENT_ROLES if roles.get(r)] + ["claude", "codex", "agy"]
+        ok = {a["id"]: a["installed"] and a["prompt"] and not (a["limit"] or {}).get("exhausted") for a in agents}
+        for a in agents:
+            a["fallback"] = None
+            if (a["limit"] or {}).get("exhausted"):
+                a["fallback"] = next((c for c in order if c != a["id"] and ok.get(c)), None)
+        return {"agents": agents, "roles": roles}
 
     def api_keys(self, tid, body):
         keys = validate_keys(body.get("keys"))
@@ -10998,12 +11564,13 @@ class App:
         return {"ok": True}
 
     def api_cancel(self, tid):
-        """폰에서 agy 세션의 진행 중인 턴을 멈춘다(ACP session/cancel). 앱의 키 막대는 훅 세션에 없어 서버 API만 있다."""
+        """폰에서 ACP 세션(agy·Claude Code·Codex)의 진행 중인 턴을 멈춘다(session/cancel). 앱의 키 막대는 훅 세션에
+        없어 서버 API만 있다."""
         if not isinstance(tid, str) or not ID_RE.match(tid):
             raise ApiError(400, "bad_id")
         if not self.hooks.has(tid):
             raise ApiError(404, "not_found")
-        if not self.agy_acp.cancel(tid):
+        if not self.acp.cancel(tid):
             raise ApiError(409, "not_running")
         return {"ok": True}
 
@@ -11028,25 +11595,44 @@ class App:
         return {"ok": True}
 
     def _hook_can_send(self, tid):
+        if self.acp.target(tid) is not None:
+            return True
         if self.hooks.wake_ready(tid):
             return True
         return (self.hooks.agy_target(tid, home=self.home) is not None
                 and self.agent_catalog.executable("agy") is not None)
 
     def _hook_send(self, tid, text):
-        """훅 세션에 글 보내기: agy는 agy acp 세션에 prompt로, Claude는 hook-wait 줄에 넣어 깨운다."""
+        """훅 세션에 글 보내기: ACP로 연 세션(agy·Claude Code·Codex)은 ACP session/prompt로, 터미널 Claude는 hook-wait
+        줄에 넣어 깨운다."""
         with self.term_lock(tid):
             self.require_claude(tid)
+            target = self.acp.target(tid)
+            if target is not None:
+                agent, sid, cwd = target
+                try:
+                    launch = self.acp.launch(agent)
+                except ApiError as e:
+                    raise ApiError(409, "unsupported", detail=e.body.get("error"))
+                err = self.hooks.begin_acp_send(tid)
+                if err == "busy":
+                    raise ApiError(409, "busy")
+                if err:
+                    raise ApiError(409, "unsupported")
+                self.acp.send(tid, agent, launch, sid, cwd, text)
+                log.info("send %s (%s acp, %d자)", tid, agent, len(text))
+                return {"ok": True, "queued": False}
             if self.hooks.agy_target(tid, home=self.home) is not None:
-                exe = self.agent_catalog.executable("agy")
-                if not exe:
+                try:
+                    launch = self.acp.launch("agy")
+                except ApiError:
                     raise ApiError(409, "unsupported")
                 sid, cwd, err = self.hooks.begin_agy_send(tid, home=self.home)
                 if err == "busy":
                     raise ApiError(409, "busy")
                 if err or not sid:
                     raise ApiError(409, "unsupported")
-                self.agy_acp.send(tid, exe, sid, cwd, text)
+                self.acp.send(tid, "agy", launch, sid, cwd, text)
                 log.info("send %s (agy acp, %d자)", tid, len(text))
                 return {"ok": True, "queued": False}
             if not self.hooks.wake_ready(tid):
@@ -11309,6 +11895,109 @@ def agent_argv(agent_id, prompt=None):
             raise ApiError(400, "prompt_unsupported")
         argv += ["--", prompt]
     return argv
+
+
+AGENT_ROLES = ("plan", "build")
+ROLES_FILE = "roles.json"  # 설정 폴더: 역할(계획·구현)별로 마지막에 시작한 에이전트
+
+
+class RoleStore:
+    """roles.json: {"plan": "claude", "build": "codex"}. 깨진 파일·모르는 값은 null로 본다. 0600 원자적 쓰기."""
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def _read(self):
+        out = {r: None for r in AGENT_ROLES}
+        if not self.path:
+            return out
+        try:
+            with open(self.path, "rb") as f:
+                data = json.loads(f.read(1 << 16).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return out
+        if isinstance(data, dict):
+            for r in AGENT_ROLES:
+                v = data.get(r)
+                if isinstance(v, str) and v in AGENT_BY_ID:
+                    out[r] = v
+        return out
+
+    def get(self):
+        with self._lock:
+            return self._read()
+
+    def set(self, role, agent):
+        with self._lock:
+            data = self._read()
+            data[role] = agent
+            if not self.path:
+                return
+            try:
+                write_private(self.path, data)
+            except OSError as e:
+                log.warning("roles.json 저장 실패: %s", e)
+
+
+def usage_subscriptions_cached():
+    """usage_subscriptions와 같은 모양이지만 이미 캐시에 있는 값만 쓴다(없으면 그 provider는 빠진다). 네트워크·명령 호출 없음."""
+    out = []
+    with _usage_limits_lock:
+        v = _usage_limits_cache.get("value")
+    if v:
+        out.append({"provider": "claude", "windows": v.get("windows") or []})
+    with _usage_sub_lock:
+        for key in ("gemini", "codex"):
+            c = _usage_sub_cache.get(key)
+            if c and c.get("value"):
+                out.append({"provider": key, "windows": c["value"].get("windows") or []})
+    return out
+
+
+_usage_warm_lock = threading.Lock()
+_usage_warm = {"running": False}
+
+
+def warm_subscriptions():
+    """구독 한도 캐시를 뒤쪽 스레드에서 채운다(한 번에 하나). usage_subscriptions가 신선한 캐시는 다시 묻지 않는다."""
+    with _usage_warm_lock:
+        if _usage_warm["running"]:
+            return
+        _usage_warm["running"] = True
+
+    def run():
+        try:
+            usage_subscriptions(False)
+        except Exception as e:  # 뒤쪽 작업: 실패해도 catalog는 캐시 없이 동작한다
+            log.warning("구독 한도 미리 읽기 실패: %s", str(e)[:200])
+        finally:
+            with _usage_warm_lock:
+                _usage_warm["running"] = False
+
+    threading.Thread(target=run, name="usage-warm", daemon=True).start()
+
+
+_AGENT_LIMIT_PROVIDER = {"claude": ("claude", None), "codex": ("codex", None), "agy": ("gemini", "Gemini")}
+
+
+def agent_limit(agent_id, subs):
+    """에이전트의 구독 한도 {"exhausted", "resets_at"}. 한도를 모르면(창 없음 포함) None."""
+    spec = _AGENT_LIMIT_PROVIDER.get(agent_id)
+    if spec is None:
+        return None
+    provider, scope = spec
+    wins = []
+    for item in subs:
+        if item.get("provider") == provider:
+            wins = [w for w in item.get("windows") or [] if isinstance(w, dict) and (scope is None or w.get("scope") == scope)]
+    wins = [w for w in wins if _usage_num(w.get("used_percent")) is not None]
+    if not wins:
+        return None
+    full = [w for w in wins if _usage_num(w["used_percent"]) >= 100]
+    ends = [(w["resets_at"], _usage_parse_ts(w["resets_at"])) for w in full if isinstance(w.get("resets_at"), str)]
+    ends = [e for e in ends if e[1] is not None]
+    return {"exhausted": bool(full), "resets_at": max(ends, key=lambda e: e[1])[0] if ends else None}
 
 
 class AgentCatalog:
@@ -12017,6 +12706,285 @@ def api_usage(query):
 
 # ---------------------------------------------------------------- HTTP
 
+# ---------------------------------------------------------------- PC 웹 화면(정적 파일)
+# 서버 파일 옆 web/ 폴더의 화면 파일을 토큰 없이 GET으로만 서빙한다(파일에 비밀이 없다). API는 지금처럼 Authorization 헤더만 받는다.
+# 이름 규칙(WEB_FILE_RE)과 확장자(WEB_TYPES)에 맞는 파일만, 심볼릭 링크 없이. mock.js(시안용 가짜 데이터)는 서빙·설치·릴리스하지 않는다.
+# 설치기·자동 업데이트는 web-install 명령으로 같은 규칙의 파일만 web/에 원자적으로 놓는다(web_files_from_dir·install_web).
+WEB_DIR_NAME = "web"
+WEB_FILE_RE = re.compile(r"^(?:(?:fonts|marks)/)?[A-Za-z0-9][A-Za-z0-9.-]{0,99}$")  # "_" 없음: 릴리스 자산 이름(web__…)과 안 겹친다
+WEB_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
+}
+WEB_EXCLUDE = frozenset(("mock.js",))
+WEB_MAX_FILE = 4 * 1024 * 1024
+WEB_MAX_FILES = 200
+WEB_MANIFEST_PREFIX = "web/"
+# 스크립트는 같은 출처 파일만(인라인·eval 없음). 화면 코드가 막대 너비를 style 속성으로 그려서 style만 'unsafe-inline'.
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+           "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
+           "frame-ancestors 'none'")
+WEB_MISSING_TEXT = ("Sheltie 웹 화면 파일이 없다(%s). 서버를 최신 버전으로 다시 설치하면 생긴다: "
+                    "macOS sh install.sh, Windows install.ps1.\n")
+_LOG_SECRET_RX = re.compile(r"(?i)([?&;][^=&\s]*(?:token|auth|key|secret|password)[^=&\s]*=)[^&\s\"]*")
+
+
+def web_root():
+    """서버 파일 옆 web/ 폴더(설치본 ~/.local/share/sheltie/web, 저장소 server/web)."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), WEB_DIR_NAME)
+
+
+def web_rel_ok(rel):
+    """web/ 안 상대 경로(슬래시)가 서빙·설치해도 되는 이름인가."""
+    if not isinstance(rel, str) or not WEB_FILE_RE.match(rel) or ".." in rel:
+        return False
+    base = rel.rsplit("/", 1)[-1]
+    # 대소문자 무시: macOS·Windows 파일 시스템에서는 /Mock.js가 mock.js를 연다
+    return base.lower() not in WEB_EXCLUDE and os.path.splitext(base)[1] in WEB_TYPES
+
+
+def web_asset_name(key):
+    """매니페스트 이름(web/fonts/x.woff2) → 릴리스 자산 이름(web__fonts__x.woff2). 자산 이름에는 /를 못 쓴다."""
+    return key.replace("/", "__")
+
+
+def redact_log(text):
+    """로그 줄의 쿼리에서 토큰처럼 보이는 값을 가린다(토큰은 URL로 받지 않지만, 잘못 넣은 것도 로그에 남기지 않는다)."""
+    return _LOG_SECRET_RX.sub(r"\1***", text)
+
+
+def web_files_from_dir(src):
+    """폴더의 웹 파일 {상대 경로: bytes}. 규칙에 안 맞는 파일(mock.js, .DS_Store 등)은 건너뛰고,
+    심볼릭 링크나 index.html 없음은 ValueError."""
+    if not os.path.isdir(src) or os.path.islink(src):
+        raise ValueError("웹 파일 폴더가 없다: %s" % src)
+    out = {}
+    for d, dirs, files in os.walk(src):
+        for n in list(dirs) + files:
+            if os.path.islink(os.path.join(d, n)):
+                raise ValueError("웹 파일 폴더에 심볼릭 링크가 있다: %s" % os.path.join(d, n))
+        for n in files:
+            rel = os.path.relpath(os.path.join(d, n), src).replace(os.sep, "/")
+            if not web_rel_ok(rel):
+                continue
+            p = os.path.join(d, n)
+            if os.path.getsize(p) > WEB_MAX_FILE:
+                raise ValueError("웹 파일이 너무 크다: %s" % rel)
+            with open(p, "rb") as f:
+                out[rel] = f.read()
+            if len(out) > WEB_MAX_FILES:
+                raise ValueError("웹 파일이 너무 많다(%d개 넘음)" % WEB_MAX_FILES)
+    if "index.html" not in out:
+        raise ValueError("웹 파일 폴더에 index.html이 없다: %s" % src)
+    return out
+
+
+def web_files_from_manifest(url, version=None, fetch=None, keys=None):
+    """서명된 릴리스 매니페스트(url: https 또는 로컬 절대 경로)의 web/ 파일 {상대 경로: bytes}.
+    서명(keys, 기본 UPDATE_PUBLIC_KEYS)·버전(기본 이 서버의 SERVER_VERSION과 같아야)·해시가 하나라도 틀리면 ValueError.
+    매니페스트에 웹 파일이 없으면(예전 릴리스) None."""
+    fetch = fetch or update_fetch
+    version = version or SERVER_VERSION
+    src = check_update_url(url)
+    try:
+        raw = fetch(src, UPDATE_MAX_MANIFEST)
+        sig = fetch((src[0], src[1] + UPDATE_SIG_SUFFIX), UPDATE_MAX_SIG).decode("ascii")
+    except (OSError, UnicodeDecodeError, http.client.HTTPException) as e:
+        raise ValueError("매니페스트를 받지 못했다(%s): %s" % (src[1], e))
+    if not verify_manifest_sig(raw, sig, keys):
+        raise ValueError("매니페스트 서명이 맞지 않는다: %s" % src[1])
+    v, files = parse_manifest(raw)
+    if v != version:
+        raise ValueError("매니페스트 버전(%s)이 이 서버 버전(%s)과 다르다" % (v, version))
+    web = {k[len(WEB_MANIFEST_PREFIX):]: h for k, h in files.items() if k.startswith(WEB_MANIFEST_PREFIX)}
+    if not web:
+        return None
+    out = {}
+    for rel, h in sorted(web.items()):
+        try:
+            data = fetch(update_sibling(src, web_asset_name(WEB_MANIFEST_PREFIX + rel)), WEB_MAX_FILE)
+        except (OSError, http.client.HTTPException) as e:
+            raise ValueError("웹 파일을 받지 못했다(%s): %s" % (rel, e))
+        if hashlib.sha256(data).hexdigest() != h:
+            raise ValueError("웹 파일 해시가 매니페스트와 다르다: %s" % rel)
+        out[rel] = data
+    return out
+
+
+def _replace_retry(replace, a, b, sleep, tries=5):
+    """폴더 이름 바꾸기. Windows는 서버가 파일을 잠깐 열고 있으면 실패할 수 있어 몇 번 다시 한다."""
+    for i in range(tries):
+        try:
+            return replace(a, b)
+        except OSError:
+            if i == tries - 1:
+                raise
+            sleep(0.2)
+
+
+def install_web(dest, files, keep_prev=False, replace=None, sleep=time.sleep):
+    """files {상대 경로: bytes}를 dest 폴더로 원자적으로 놓는다: 같은 부모 폴더의 임시 폴더에 다 쓴 뒤 이름만 바꾼다.
+    쓰다 실패하면 임시 폴더만 지우고 dest는 그대로, 바꾸다 실패하면 이전 dest를 되돌린다.
+    이전 dest는 keep_prev면 dest.prev로 남긴다(설치기·startup_guard가 서버를 되돌릴 때 같이 되돌린다), 아니면 지운다.
+    keep_prev인데 이전 dest가 없었으면 빈 dest.prev를 둔다(되돌릴 때 dest를 지우라는 표시)."""
+    replace = replace or os.replace
+    if "index.html" not in files:
+        raise ValueError("웹 파일에 index.html이 없다")
+    if len(files) > WEB_MAX_FILES:
+        raise ValueError("웹 파일이 너무 많다")
+    for rel in files:
+        if not web_rel_ok(rel):
+            raise ValueError("웹 파일 이름 거부: %r" % (rel,))
+    dest = os.path.abspath(dest)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    stage = os.path.join(parent, ".%s.new.%d.%s" % (os.path.basename(dest), os.getpid(), secrets.token_hex(4)))
+    prev = dest + ".prev"
+    had = False
+    try:
+        os.mkdir(stage, 0o755)
+        for rel, data in sorted(files.items()):
+            p = os.path.join(stage, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        if os.path.isdir(prev) and not os.path.islink(prev):
+            shutil.rmtree(prev)
+        elif os.path.lexists(prev):
+            os.unlink(prev)
+        had = os.path.lexists(dest)
+        if had:
+            _replace_retry(replace, dest, prev, sleep)
+        try:
+            _replace_retry(replace, stage, dest, sleep)
+        except OSError:
+            if had:
+                _replace_retry(replace, prev, dest, sleep)
+            raise
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    if had and not keep_prev:
+        shutil.rmtree(prev, ignore_errors=True)
+    elif keep_prev and not had:
+        try:
+            os.mkdir(prev, 0o755)
+        except OSError:
+            pass
+    return sorted(files)
+
+
+def web_prev_drop(web):
+    """web.prev(업데이트 전 웹 파일)를 지운다."""
+    prev = web + ".prev"
+    try:
+        if os.path.isdir(prev) and not os.path.islink(prev):
+            shutil.rmtree(prev)
+        elif os.path.lexists(prev):
+            os.unlink(prev)
+    except OSError as e:
+        log.warning("이전 웹 화면 파일을 지우지 못했다(%s): %s", prev, e)
+
+
+def web_rollback(web, replace=None, sleep=time.sleep):
+    """서버를 이전 버전으로 되돌릴 때 웹 파일도: web.prev가 있으면 web/을 그것으로 원자적으로 바꾸고,
+    빈 web.prev(업데이트 전에는 web/이 없었다)면 web/을 지운다. web.prev가 없으면(이번 업데이트가 웹 파일을 안 바꿨다)
+    그대로 둔다. 바꿨으면 True. 실패하면 OSError(web/은 이전 상태로)."""
+    replace = replace or os.replace
+    prev = web + ".prev"
+    if not os.path.isdir(prev) or os.path.islink(prev):
+        return False
+    aside = "%s.rollback.%d.%s" % (web, os.getpid(), secrets.token_hex(4))
+    restore = bool(os.listdir(prev))
+    had = os.path.lexists(web)
+    if had:
+        _replace_retry(replace, web, aside, sleep)
+    if restore:
+        try:
+            _replace_retry(replace, prev, web, sleep)
+        except OSError:
+            if had:
+                _replace_retry(replace, aside, web, sleep)
+            raise
+    else:
+        try:
+            os.rmdir(prev)
+        except OSError:
+            pass
+    if had:
+        shutil.rmtree(aside, ignore_errors=True)
+    return True
+
+
+def cmd_web_install(args, out=None, err=None):
+    """sheltie.py web-install --dir <설치 폴더/web> (--from-dir <폴더> | --manifest <매니페스트 위치>) [--keep-prev]
+    설치기가 부른다. 0 설치함, 3 매니페스트에 웹 파일 없음(그대로 둠), 1 실패(그대로 둠), 2 사용법."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    opts = {}
+    keep = False
+    bad = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--keep-prev":
+            keep = True
+        elif a in ("--dir", "--from-dir", "--manifest") and i + 1 < len(args) and a not in opts:
+            opts[a] = args[i + 1]
+            i += 1
+        else:
+            bad = True
+        i += 1
+    if bad or "--dir" not in opts or ("--from-dir" in opts) == ("--manifest" in opts):
+        print("사용법: sheltie.py web-install --dir <폴더> (--from-dir <폴더> | --manifest <매니페스트>) [--keep-prev]",
+              file=err)
+        return 2
+    try:
+        if "--from-dir" in opts:
+            files = web_files_from_dir(opts["--from-dir"])
+        else:
+            files = web_files_from_manifest(opts["--manifest"])
+            if files is None:
+                print("웹 화면 파일이 릴리스에 없어 그대로 둔다", file=out)
+                return 3
+        install_web(opts["--dir"], files, keep_prev=keep)
+    except (OSError, ValueError) as e:
+        print("웹 화면 파일을 두지 못했다(그대로 둠): %s" % e, file=err)
+        return 1
+    print("웹 화면 파일 %d개: %s" % (len(files), opts["--dir"]), file=out)
+    return 0
+
+
+def web_local_url(cfg):
+    """이 PC 브라우저용 주소. 127.0.0.1에 열리면 localhost(웹 화면이 그 출처에 토큰을 저장한다)."""
+    bind = cfg.get("bind") or "127.0.0.1"
+    host = "localhost" if bind == "127.0.0.1" else bind
+    return "http://%s:%d/" % (host, int(cfg.get("port") or 8790))
+
+
+def cmd_web(out=None, cfg=None, runner=None):
+    """웹 화면 주소 출력. 토큰은 출력하지 않는다(설정 파일 위치만)."""
+    out = out or sys.stdout
+    cfg = cfg or load_config()
+    print("PC 웹 화면: %s" % web_local_url(cfg), file=out)
+    try:
+        remote = server_public_url(cfg, runner=runner)
+    except Exception:  # noqa: BLE001  tailscale이 없거나 응답이 이상해도 로컬 주소는 보여 준다
+        remote = None
+    if remote:
+        print("다른 기기(Tailscale): %s/" % remote.rstrip("/"), file=out)
+    print("처음 열면 토큰을 붙여 넣는다: %s 의 token 값(폰 앱과 같은 토큰)"
+          % (cfg.get("_path") or "~/.config/sheltie/config.json"), file=out)
+    return 0
+
+
 ROUTES = [
     ("GET", re.compile(r"^/api/health$"), "health"),
     ("GET", re.compile(r"^/api/terminals$"), "terminals"),
@@ -12053,8 +13021,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
     sys_version = ""
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, fmt, *args):  # 요청 줄만(헤더·본문 없음)
-        log.info("%s %s", self.client_address[0], fmt % args)
+    def log_message(self, fmt, *args):  # 요청 줄만(헤더·본문 없음). 쿼리의 토큰 같은 값은 가린다
+        log.info("%s %s", self.client_address[0], redact_log(fmt % args))
+
+    def _static(self, path):
+        """GET 정적 웹 파일(토큰 없음). 규칙에 맞는 이름만, web/ 밖(..·심볼릭 링크)은 404."""
+        root = getattr(self.server, "web_dir", None) or web_root()
+        rel = "index.html" if path == "/" else path[1:]
+        hdr = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": WEB_CSP,
+               "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}
+
+        def plain(code, text):
+            data = text.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in hdr.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        if not web_rel_ok(rel):
+            return plain(404, "not found\n")
+        try:
+            real_root = os.path.realpath(root)
+        except OSError:
+            real_root = None
+        if not real_root or not os.path.isdir(real_root):
+            return plain(404, WEB_MISSING_TEXT % root if rel == "index.html" else "not found\n")
+        full = os.path.join(real_root, *rel.split("/"))
+        # 웹 폴더 안의 심볼릭 링크(파일·폴더)는 따라가지 않는다: 실제 경로가 이름 그대로여야 한다
+        if os.path.normcase(os.path.realpath(full)) != os.path.normcase(full):
+            return plain(404, "not found\n")
+        try:
+            fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        except OSError:
+            return plain(404, "not found\n")
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > WEB_MAX_FILE:
+                return plain(404, "not found\n")
+            data = f.read(WEB_MAX_FILE + 1)
+        etag = '"%x-%x"' % (len(data), st.st_mtime_ns)
+        ext = os.path.splitext(rel)[1]
+        cache = "no-cache" if ext in (".html", ".css", ".js") else "max-age=86400"
+        not_modified = etag in [t.strip() for t in (self.headers.get("If-None-Match") or "").split(",")]
+        self.send_response(304 if not_modified else 200)
+        self.send_header("Content-Type", WEB_TYPES[ext])
+        self.send_header("Content-Length", "0" if not_modified else str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("ETag", etag)
+        for k, v in hdr.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not not_modified:
+            self.wfile.write(data)
+        return None
 
     def _reply(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -12195,6 +13218,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _handle(self, method):
         app = self.server.app
         try:
+            if method == "GET":
+                spath = self.path.split("?", 1)[0].split("#", 1)[0]  # urlsplit은 //로 시작하면 앞을 호스트로 읽는다
+                if not spath.startswith(("/api/", "/hook/")) and spath not in ("/api", "/hook"):
+                    return self._static(spath)  # 웹 화면 파일: 토큰 없이(비밀이 없다)
             if not self._authorized():
                 self.close_connection = True
                 return self._reply(401, {"error": "unauthorized"})
@@ -12615,13 +13642,19 @@ def parse_manifest(data):
     if not isinstance(files, dict):
         raise ValueError("매니페스트에 files가 없다")
     out = {}
-    for name in UPDATE_FILE_NAMES:
+    # 웹 화면 파일(web/<경로>)은 이름 규칙에 맞는 것만. 예전 서버는 이 항목을 모르고 버린다(호환).
+    names = list(UPDATE_FILE_NAMES) + sorted(
+        k for k in files if isinstance(k, str) and k.startswith(WEB_MANIFEST_PREFIX)
+        and web_rel_ok(k[len(WEB_MANIFEST_PREFIX):]))
+    for name in names:
         if name not in files:
             continue
         h = files[name]
         if not isinstance(h, str) or not SHA256_RE.match(h):
             raise ValueError("매니페스트 해시 형식이 다르다: %s" % name)
         out[name] = h
+    if sum(1 for k in out if k.startswith(WEB_MANIFEST_PREFIX)) > WEB_MAX_FILES:
+        raise ValueError("매니페스트의 웹 파일이 너무 많다")
     return v, out
 
 
@@ -12640,6 +13673,11 @@ def spawn_installer(installer, server_file, log_path, windows=None):
     windows = IS_WINDOWS if windows is None else windows
     env = dict(os.environ)
     env["SHELTIE_SRC"] = server_file
+    # 받은 웹 화면 파일(서버 파일 옆 web/, 해시 확인됨). 없으면(예전 매니페스트) 넘기지 않는다: 설치기가 릴리스에서 직접 받아 본다.
+    env.pop("SHELTIE_WEB", None)
+    web = os.path.join(os.path.dirname(server_file), WEB_DIR_NAME)
+    if os.path.isdir(web):
+        env["SHELTIE_WEB"] = web
     os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
     with open(log_path, "wb") as out:
         kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, close_fds=True,
@@ -12853,6 +13891,10 @@ class Updater:
         up = self._watching(st)
         if not up:
             self._clear_starts()
+            if st["updated"] and st["updated"].get("to") == self.version:
+                # 지금 버전으로 온 업데이트의 감시가 끝났다(꺼져 있어 settle을 못 했다). 다른 버전 기록이면 지금 설치기가
+                # 새 서버를 띄운 중일 수 있어 web.prev를 건드리지 않는다(설치기가 되돌릴 때 쓴다).
+                web_prev_drop(self.web_dir())
             if st["updated"]:
                 st["updated"] = None
                 self.save_state(st)
@@ -12879,6 +13921,12 @@ class Updater:
             except OSError:
                 pass
             return False
+        # 웹 파일도 업데이트 전으로(설치기가 web.prev를 감시가 끝날 때까지 남긴다). 실패해도 서버는 이미 되돌렸다.
+        try:
+            if web_rollback(self.web_dir()):
+                log.warning("웹 화면 파일도 이전 것으로 되돌렸다: %s", self.web_dir())
+        except OSError as e:
+            log.error("이전 웹 화면 파일로 되돌리지 못했다(%s.prev): %s", self.web_dir(), e)
         self._mark_failed(st, self.version)
         st["updated"] = None
         st["attempted"] = st["attempted_at"] = None
@@ -12889,9 +13937,14 @@ class Updater:
         self._clear_starts()
         return True
 
+    def web_dir(self):
+        """설치된 서버 파일 옆 web/."""
+        return os.path.join(os.path.dirname(self.server_file), WEB_DIR_NAME)
+
     def settle(self):
-        """업데이트 뒤 UPDATE_WATCH 동안 무사했다: 시작 기록을 지운다."""
+        """업데이트 뒤 UPDATE_WATCH 동안 무사했다: 시작 기록과 되돌릴 웹 파일(web.prev)을 지운다."""
         self._clear_starts()
+        web_prev_drop(self.web_dir())
         st = self.load_state()
         if st["updated"]:
             st["updated"] = None
@@ -12998,6 +14051,24 @@ class Updater:
             self.save_state(st)
             shutil.rmtree(self.work, ignore_errors=True)
             return "bad_server_file"
+        # 웹 화면 파일: 매니페스트에 있으면 전부 받아 해시를 보고 받은 서버 옆 web/에 둔다(spawn_installer가 SHELTIE_WEB으로 넘긴다).
+        # 하나라도 못 받거나 다르면 이번 업데이트 전체를 하지 않는다(서버만 바뀌고 화면이 옛것으로 남지 않게).
+        for key in sorted(k for k in files if k.startswith(WEB_MANIFEST_PREFIX)):
+            rel = key[len(WEB_MANIFEST_PREFIX):]
+            try:
+                data = self.fetch(update_sibling(src, web_asset_name(key)), WEB_MAX_FILE)
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                shutil.rmtree(self.work, ignore_errors=True)
+                self._fetch_failed(st, key, e)
+                return "download_error"
+            if hashlib.sha256(data).hexdigest() != files[key]:
+                log.warning("업데이트 %s 거부: %s 해시가 매니페스트와 다르다", v, key)
+                shutil.rmtree(self.work, ignore_errors=True)
+                return "hash_mismatch"
+            p = os.path.join(dest, WEB_DIR_NAME, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
         if self.busy():
             log.info("업데이트 적용을 미룬다: 승인·질문을 기다리는 세션이 있다")
             return "busy"
@@ -13146,17 +14217,27 @@ def cmd_serve():
         log.exception("업데이트 시작 점검 오류")
     log.info("시작 %s:%d (푸시: %s, 서버 %s)", cfg["bind"], cfg["port"], "중계" if cfg.get("push_relay_url") else "직접",
              SERVER_VERSION)
+    log.info("웹 화면 %s (%s)", web_local_url(cfg),
+             "파일 있음" if os.path.isfile(os.path.join(web_root(), "index.html")) else "파일 없음: " + web_root())
     app.poll(initial=True)
     threading.Thread(target=app.events_loop, name="events", daemon=True).start()
     threading.Thread(target=app.poll_loop, name="poll", daemon=True).start()
     threading.Thread(target=app.screen_poll_loop, name="screen-poll", daemon=True).start()
     threading.Thread(target=updater.run, args=(app.stop,), name="update", daemon=True).start()
     threading.Thread(target=usage_prewarm, name="usage-prewarm", daemon=True).start()
+    if not IS_WINDOWS:
+        # launchd·kill의 SIGTERM에도 finally를 돌린다: ACP 자식은 자기 프로세스 그룹이라 서버와 같이 끝나지 않는다
+        def on_term(_sig, _frame):
+            raise SystemExit(0)
+        try:
+            signal.signal(signal.SIGTERM, on_term)
+        except ValueError:  # 메인 스레드가 아니다(테스트)
+            pass
     try:
         srv.serve_forever()
     finally:
         app.stop.set()
-        app.agy_acp.shutdown()
+        app.acp.shutdown()
     return 0
 
 
@@ -13750,6 +14831,10 @@ def main(argv=None):
         return cmd_run(argv[1:])
     if cmd == "codex-trust":  # 설치기가 부른다
         return cmd_codex_trust(argv[1:])
+    if cmd == "web-install":  # 설치기가 부른다(서버 로그 파일을 열지 않는다)
+        return cmd_web_install(argv[1:])
+    if cmd == "web":
+        return cmd_web()
     setup_logging()
     if cmd == "init":
         init_config()
@@ -13760,7 +14845,7 @@ def main(argv=None):
         return cmd_test_push()
     if cmd == "pair":
         return cmd_pair()
-    print("사용법: sheltie.py [init|serve|test-push|pair|codex-trust|hook <claude|codex|qwen|opencode>|hook-wait claude|run <에이전트> [인자…]]",
+    print("사용법: sheltie.py [init|serve|test-push|pair|web|web-install|codex-trust|hook <claude|codex|qwen|opencode>|hook-wait claude|run <에이전트> [인자…]]",
           file=sys.stderr)
     return 2
 

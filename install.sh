@@ -982,7 +982,20 @@ with os.fdopen(fd, "w") as f:
 os.replace(tmp, p)
 ' || say "경고: 업데이트 결과를 남기지 못했다: $CONFIG_DIR/$UPDATE_STATUS_NAME" >&2
 }
+WEB_DIR="$DATA_DIR/web"
+WEB_SET=0   # 이번 업데이트가 웹 화면 파일을 바꿨다(되돌릴 때 같이 되돌린다)
+HAD_WEB=0   # 바꾸기 전에 web/이 있었다(있었으면 web.prev로 남아 있다. 없었으면 빈 web.prev가 그 표시)
+web_rollback() { # 업데이트가 바꾼 웹 화면 파일을 이전 것으로(없었으면 지운다)
+  [ "$WEB_SET" = 1 ] || return 0
+  if [ "$HAD_WEB" = 1 ] && [ -d "$WEB_DIR.prev" ]; then
+    rm -rf "$WEB_DIR" && mv "$WEB_DIR.prev" "$WEB_DIR" || say "경고: 이전 웹 화면 파일을 되돌리지 못했다: $WEB_DIR.prev" >&2
+  elif [ "$HAD_WEB" = 0 ]; then
+    rm -rf "$WEB_DIR" "$WEB_DIR.prev"
+  fi
+  WEB_SET=0
+}
 update_fail() { # <이유> [permanent]: 서버를 건드리기 전 실패. permanent(릴리스가 잘못됨)가 아니면 일시적 실패다
+  web_rollback
   say "업데이트 중단: $1" >&2
   _tr=1; [ "${2:-}" != permanent ] || _tr=0
   [ ! -d "$CONFIG_DIR" ] || update_status failed "${NEWV:-}" "${OLDV:-}" "$1" "$_tr"
@@ -1069,9 +1082,33 @@ sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups(
   SYS_INSTALLED=0
   [ ! -e "$SYS_PLIST" ] || SYS_INSTALLED=1
   say "Sheltie 서버 업데이트: ${OLDV:-?} -> $NEWV"
+  # 웹 화면 파일: 서버가 받아 해시를 확인한 폴더(SHELTIE_WEB). 없으면(웹 파일을 모르는 예전 서버가 띄움) 새 서버 파일이
+  # 릴리스 매니페스트의 서명·버전·해시를 확인해 직접 받는다. 실패하면 웹 화면만 이전대로 두고 서버 업데이트는 계속한다.
+  _wsrc=${SHELTIE_WEB:-}
+  _wman=$(config_value update_url); [ -n "$_wman" ] || _wman="${DEFAULT_SRC%/*}/manifest.json"
   if [ "$DRY" = 1 ]; then
+    if [ -n "$_wsrc" ]; then say "+ 웹 화면 파일 $_wsrc -> $WEB_DIR (이전 것은 $WEB_DIR.prev)"
+    else say "+ 웹 화면 파일 $_wman -> $WEB_DIR (서명 확인, 이전 것은 $WEB_DIR.prev)"; fi
     say "+ $SERVER -> $SERVER.prev, $SRC -> $SERVER, 훅 다시 등록, 서비스 다시 시작, ${WAIT}초 안에 $NEWV 확인(아니면 되돌림)"
     exit 0
+  fi
+  # 지난 업데이트가 남긴 web.prev는 이번 업데이트 것이 아니다(서버가 되돌릴 때 잘못 쓰지 않게)
+  rm -rf "$WEB_DIR.prev"
+  [ ! -d "$WEB_DIR" ] || HAD_WEB=1
+  if [ -n "$_wsrc" ]; then
+    [ -d "$_wsrc" ] || update_fail "받은 웹 화면 파일 폴더가 없다: $_wsrc"
+    WEB_SET=1
+    "$PYTHON" "$SRC" web-install --dir "$WEB_DIR" --from-dir "$_wsrc" --keep-prev \
+      || { WEB_SET=0; update_fail "웹 화면 파일을 두지 못했다: $WEB_DIR"; }
+  else
+    WEB_SET=1
+    _wrc=0
+    "$PYTHON" "$SRC" web-install --dir "$WEB_DIR" --manifest "$_wman" --keep-prev || _wrc=$?
+    case $_wrc in
+      0) ;;
+      3) WEB_SET=0 ;;
+      *) WEB_SET=0; say "경고: 웹 화면 파일을 받지 못해 이전대로 둔다(서버 업데이트는 계속)." >&2 ;;
+    esac
   fi
   # 교체: 지금 서버는 .prev로 남기고, 새 파일은 같은 폴더 임시 파일에서 rename(반쯤 쓴 파일로 뜨지 않게)
   cp -p "$SERVER" "$SERVER.prev" || update_fail "지금 서버를 보관하지 못했다: $SERVER.prev"
@@ -1104,6 +1141,8 @@ sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups(
   if wait_version "$NEWV" "$WAIT"; then
     update_status ok "$NEWV" "$OLDV" "" 0
     rm -f "$PLIST.prev"
+    # web.prev는 남긴다: 업데이트 뒤 감시 시간(1시간) 안에 새 서버가 뜨자마자 죽어 서버가 sheltie.py.prev로
+    # 되돌리면(startup_guard) 웹 파일도 이것으로 되돌린다. 감시가 끝나면 서버가 지운다(settle).
     say "업데이트 완료: $NEWV"
     exit 0
   fi
@@ -1111,6 +1150,7 @@ sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups(
   say "새 서버($NEWV)가 ${WAIT}초 안에 답하지 않아 이전 서버(${OLDV:-?})로 되돌린다." >&2
   _rtmp=$(mktemp "$DATA_DIR/sheltie.XXXXXX") && cp -p "$SERVER.prev" "$_rtmp" && mv -f "$_rtmp" "$SERVER" \
     || say "경고: 이전 서버 파일을 되돌리지 못했다. 직접 복사해라: cp '$SERVER.prev' '$SERVER'" >&2
+  web_rollback
   if [ "$_mode" = reload ] && [ -f "$PLIST.prev" ]; then
     mv -f "$PLIST.prev" "$PLIST" && cp "$PLIST" "$PLIST_COPY"
   fi
@@ -1288,6 +1328,21 @@ sys.exit(0 if hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest() == want
   mv -f "$TMP" "$SERVER"
   trap - EXIT
 fi
+# ---- 2a. 웹 화면 파일(설치 폴더 web/). 서버 파일 옆 web/ 폴더(저장소에서 설치), 아니면 https 서버 파일 옆
+# manifest.json(서명·버전·해시 확인). 실패해도 설치는 계속한다(웹 화면만 빠지고 다음 업데이트가 채운다).
+WEB_DIR="$DATA_DIR/web"
+_wmode=""; _warg=""
+case "$SRC" in
+  https://*) _wmode=--manifest; _warg="${SRC%/*}/manifest.json" ;;
+  *) if [ -d "$(dirname "$SRC")/web" ]; then _wmode=--from-dir; _warg="$(cd "$(dirname "$SRC")" && pwd)/web"; fi ;;
+esac
+if [ -z "$_wmode" ]; then
+  say "(웹 화면 파일 없음: $(dirname "$SRC")/web)"
+elif [ "$DRY" = 1 ]; then
+  printf '+ %s %s web-install --dir %s %s %s\n' "$PYTHON" "$SERVER" "$WEB_DIR" "$_wmode" "$_warg"
+elif ! "$PYTHON" "$SERVER" web-install --dir "$WEB_DIR" "$_wmode" "$_warg"; then
+  say "경고: 웹 화면 파일을 두지 못했다. 서버는 그대로 설치한다(웹 화면은 다음 업데이트 때 채워진다)." >&2
+fi
 # 이전 설치: 새 서버 파일이 제자리에 있을 때만 내리고 설정을 옮긴다(init이 새 토큰을 만들기 전에).
 old_stop_and_move
 run "$PYTHON" "$SERVER" init
@@ -1415,6 +1470,12 @@ if [ -n "$TS" ]; then
   fi
 else
   say "(tailscale 없이 설치해서 pair는 건너뜀)"
+fi
+# PC 웹 화면 주소(토큰은 출력하지 않는다: 설정 파일 위치만)
+if [ "$DRY" = 1 ]; then
+  say "+ $PYTHON $SERVER web"
+else
+  "$PYTHON" "$SERVER" web || say "PC 웹 화면: http://localhost:$PORT/"
 fi
 if [ "$NOHOOKS" != 1 ]; then
   say "Claude Code·Codex·Qwen Code·OpenCode를 새로 시작해야 훅이 적용된다."

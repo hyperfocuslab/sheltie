@@ -753,11 +753,21 @@ class CrashGuardTests(UpdaterTestBase):
             self.assertEqual(f.read(), server_text("1.0.1"))
 
     def test_after_watch_period_nothing_and_record_cleared(self):
+        os.makedirs(os.path.join(self.inst, "web.prev"))
         self.updated(at=self.now - hr.UPDATE_WATCH - 1)
         for _ in range(4):
             self.assertFalse(self.updater("1.0.1").startup_guard())
         self.assertIsNone(self.state()["updated"])
         self.assertFalse(os.path.exists(self.starts_path()))
+        self.assertFalse(os.path.lexists(os.path.join(self.inst, "web.prev")))
+
+    def test_new_server_started_by_installer_keeps_web_prev(self):
+        # 설치기가 1.0.2를 띄운 직후(결과 파일을 쓰기 전): 기록은 아직 지난 업데이트(1.0.1)다. web.prev는 설치기가
+        # 120초 확인에 실패하면 되돌릴 때 쓰므로 지우면 안 된다.
+        os.makedirs(os.path.join(self.inst, "web.prev", "x"))
+        self.updated()
+        self.assertFalse(self.updater("1.0.2").startup_guard())
+        self.assertTrue(os.path.isdir(os.path.join(self.inst, "web.prev", "x")))
 
     def test_no_prev_file_no_rollback(self):
         os.unlink(self.server_file + ".prev")
@@ -775,7 +785,77 @@ class CrashGuardTests(UpdaterTestBase):
             self.assertFalse(u.startup_guard())
         self.assertFalse(os.path.exists(self.starts_path()))
 
+    # ---- 웹 화면 파일: 서버를 되돌리면 web/도 업데이트 전(web.prev)으로
+    def web_tree(self, name="web"):
+        d = os.path.join(self.inst, name)
+        out = {}
+        for root, _, fs in os.walk(d):
+            for n in fs:
+                with open(os.path.join(root, n)) as f:
+                    out[os.path.relpath(os.path.join(root, n), d).replace(os.sep, "/")] = f.read()
+        return out
+
+    def put_web(self, name, tag):
+        hr.install_web(os.path.join(self.inst, name), {"index.html": ("<html>" + tag).encode(),
+                                                       "fonts/A.woff2": ("font" + tag).encode()})
+
+    def crash(self, n=hr.UPDATE_CRASH_STARTS):
+        self.updated()
+        for i in range(n - 1):
+            self.assertFalse(self.updater("1.0.1").startup_guard())
+            self.now += 30
+        with self.assertLogs("sheltie", "WARNING") as cm:
+            self.assertTrue(self.updater("1.0.1").startup_guard())
+        return "\n".join(cm.output)
+
+    def test_rollback_restores_web_from_prev(self):
+        web = os.path.join(self.inst, "web")
+        self.put_web("web", "v0")
+        hr.install_web(web, {"index.html": b"<html>v1", "app.js": b"v1"}, keep_prev=True)  # 설치기가 한 것
+        self.assertEqual(self.web_tree("web.prev"), {"index.html": "<html>v0", "fonts/A.woff2": "fontv0"})
+        self.crash()
+        with open(self.server_file) as f:
+            self.assertEqual(f.read(), server_text("1.0.0"))
+        self.assertEqual(self.web_tree(), {"index.html": "<html>v0", "fonts/A.woff2": "fontv0"})
+        self.assertFalse(os.path.lexists(web + ".prev"))
+        self.assertEqual([n for n in os.listdir(self.inst) if n.startswith(("web", ".web"))], ["web"])
+
+    def test_rollback_removes_web_that_was_not_there(self):
+        web = os.path.join(self.inst, "web")
+        hr.install_web(web, {"index.html": b"<html>v1"}, keep_prev=True)  # 업데이트 전에는 web/이 없었다
+        self.assertTrue(os.path.isdir(web + ".prev"))
+        self.assertEqual(os.listdir(web + ".prev"), [])
+        self.crash()
+        self.assertFalse(os.path.lexists(web))
+        self.assertFalse(os.path.lexists(web + ".prev"))
+
+    def test_rollback_without_web_prev_keeps_web(self):
+        # 이번 업데이트가 웹 파일을 바꾸지 않았다(예전 매니페스트·받기 실패): web/은 그대로
+        self.put_web("web", "v0")
+        self.crash()
+        self.assertEqual(self.web_tree(), {"index.html": "<html>v0", "fonts/A.woff2": "fontv0"})
+
+    def test_web_rollback_failure_still_rolls_back_server(self):
+        self.put_web("web", "v1")
+        with open(os.path.join(self.inst, "web.prev"), "w") as f:
+            f.write("not a folder")
+        self.crash()
+        with open(self.server_file) as f:
+            self.assertEqual(f.read(), server_text("1.0.0"))
+        self.assertEqual(self.web_tree(), {"index.html": "<html>v1", "fonts/A.woff2": "fontv1"})
+
+    def test_settle_removes_web_prev(self):
+        self.put_web("web", "v0")
+        hr.install_web(os.path.join(self.inst, "web"), {"index.html": b"<html>v1"}, keep_prev=True)
+        self.updated()
+        self.assertFalse(self.updater("1.0.1").startup_guard())
+        self.assertTrue(os.path.isdir(os.path.join(self.inst, "web.prev")))  # 감시 중에는 남긴다
+        self.updater("1.0.1").settle()
+        self.assertFalse(os.path.lexists(os.path.join(self.inst, "web.prev")))
+        self.assertEqual(self.web_tree(), {"index.html": "<html>v1"})
+
     def test_run_settles_after_watch_period(self):
+        os.makedirs(os.path.join(self.inst, "web.prev"))
         self.updated(at=self.now - hr.UPDATE_WATCH + 0.05)
         u = self.updater("1.0.1", auto_update=False)
         self.assertFalse(u.startup_guard())
@@ -787,6 +867,7 @@ class CrashGuardTests(UpdaterTestBase):
         self.assertFalse(t.is_alive())  # 꺼져 있으면 정리 뒤 끝난다
         self.assertFalse(os.path.exists(self.starts_path()))
         self.assertIsNone(self.state()["updated"])
+        self.assertFalse(os.path.lexists(os.path.join(self.inst, "web.prev")))
 
     def serve_with(self, guard, running=False):
         """cmd_serve를 가짜 앱·임시 포트로 돌린다. guard: startup_guard 대신, running: 같은 설정 서버가 이미 답하는가."""
@@ -1004,6 +1085,9 @@ class ReleaseScriptTests(unittest.TestCase):
             os.makedirs(os.path.join(self.repo, os.path.dirname(rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(self.repo, rel))
         os.makedirs(os.path.join(self.repo, "server"))
+        shutil.copytree(os.path.join(ROOT, "server", "web"), os.path.join(self.repo, "server", "web"))
+        # 저장소 index.html 대신 시험용(참조가 모두 있는 것): 참조 검사 시험이 실제 화면 작업과 엮이지 않게
+        self.write_web("index.html", self.GOOD_INDEX)
         with open(os.path.join(ROOT, "server", "sheltie.py"), encoding="utf-8") as f:
             src = f.read()
         src = src.replace(hr.UPDATE_PUBLIC_KEYS[0], TEST_PUB)
@@ -1019,9 +1103,32 @@ class ReleaseScriptTests(unittest.TestCase):
         self.fake("gh", 'echo "gh $*" >> "%s/gh.log"; exit 0' % self.tmp)
         self.fake("security", 'case "$*" in *sheltie-release-signing*-w*) echo "${KEY_HEX}";; *) exit 44;; esac')
 
+    GOOD_INDEX = ('<!doctype html><html><head><link rel="icon" href="marks/sheltie-mark.png">'
+                  '<link rel="preload" href="./fonts/SheltieSans-Regular.woff2" as="font">'
+                  '<link rel="stylesheet" href="app.css?v=1"><link rel="canonical" href="https://example.invalid/x">'
+                  '</head><body><a href="#main">본문</a><a href="mailto:a@example.invalid">메일</a>'
+                  '<img src="data:image/png;base64,AA=="><script src="app.js"></script></body></html>')
+
     def write_server(self, text):
         with open(self.server, "w", encoding="utf-8") as f:
             f.write(text)
+
+    def write_web(self, rel, text):
+        p = os.path.join(self.repo, "server", "web", rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def commit_web(self, rel, text):
+        self.write_web(rel, text)
+        self.git("add", "server/web")
+        self.git("commit", "-q", "-m", "web")
+        self.write_server(open(self.server, encoding="utf-8").read().replace(
+            'SERVER_VERSION = "1.0.0"', 'SERVER_VERSION = "1.0.1"'))
+        self.git("add", "server/sheltie.py")
+        self.git("commit", "-q", "-m", "v1.0.1")
+        self.git("push", "-q", "origin", "main")
+        return self.release("1.0.1")
 
     def fake(self, name, body):
         p = os.path.join(self.bin, name)
@@ -1041,6 +1148,62 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("manifest.json.sig: 서명·검증 완료", r.stdout)
         self.assertRegex(r.stdout, r"\+ gh release create server-v1\.0\.0 .*manifest\.json .*manifest\.json\.sig")
         self.assertNotIn(TEST_SECRET.hex(), r.stdout + r.stderr)
+
+    def test_web_files_in_signed_manifest_and_uploaded(self):
+        r = self.release()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        start = r.stdout.index("manifest.json:\n") + len("manifest.json:\n")
+        manifest = json.loads(r.stdout[start:r.stdout.index("}\n}", start) + 3])
+        web = {k: v for k, v in manifest["files"].items() if k.startswith("web/")}
+        self.assertIn("web/index.html", web)
+        self.assertIn("web/app.js", web)
+        self.assertTrue(any(k.startswith("web/fonts/") for k in web))
+        self.assertNotIn("web/mock.js", web)
+        with open(os.path.join(self.repo, "server", "web", "index.html"), "rb") as f:
+            self.assertEqual(web["web/index.html"], sha(f.read()))
+        create = next(l for l in r.stdout.splitlines() if l.startswith("+ gh release create"))
+        for k in web:
+            self.assertIn("/" + hr.web_asset_name(k), create)
+        self.assertNotIn("mock.js", create)
+        self.assertIn("(릴리스에서 뺌: server/web/mock.js)", r.stdout)
+
+    def test_release_without_web_refused(self):
+        self.git("rm", "-r", "-q", "server/web")
+        self.git("commit", "-q", "-m", "no web")
+        self.write_server(open(self.server, encoding="utf-8").read().replace(
+            'SERVER_VERSION = "1.0.0"', 'SERVER_VERSION = "1.0.1"'))
+        self.git("add", "server/sheltie.py")
+        self.git("commit", "-q", "-m", "v1.0.1")
+        self.git("push", "-q", "origin", "main")
+        r = self.release("1.0.1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("index.html", r.stderr)
+        self.assertNotIn("gh release create", r.stdout)
+
+    def test_index_referencing_excluded_mock_refused(self):
+        # 시안용 mock.js는 릴리스에서 빠진다: index.html이 아직 부르면 PC에서 화면이 깨진다
+        r = self.commit_web("index.html", self.GOOD_INDEX.replace(
+            '<script src="app.js">', '<script src="mock.js"></script><script src="app.js">'))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mock.js", r.stderr)
+        self.assertNotIn("gh release create", r.stdout)
+
+    def test_index_referencing_missing_or_escaping_file_refused(self):
+        for ref in ("nope.js", "/fonts/Nope.woff2", "../sheltie.py", "Mock.js"):
+            with self.subTest(ref=ref):
+                self.setUp()
+                r = self.commit_web("index.html", self.GOOD_INDEX.replace('src="app.js"', 'src="%s"' % ref))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn(ref.lstrip("/"), r.stderr)
+                self.assertNotIn("gh release create", r.stdout)
+
+    def test_css_url_missing_refused(self):
+        with open(os.path.join(self.repo, "server", "web", "app.css"), encoding="utf-8") as f:
+            css = f.read()
+        r = self.commit_web("app.css", css + "\n@font-face{font-family:X;src:url( 'fonts/Gone.woff2' ) format(\"woff2\")}\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("fonts/Gone.woff2", r.stderr)
+        self.assertNotIn("gh release create", r.stdout)
 
     def test_head_must_be_version_bump_commit(self):
         with open(os.path.join(self.repo, "notes.txt"), "w") as f:

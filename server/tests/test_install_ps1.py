@@ -36,6 +36,15 @@ elif cmd == "codex-trust":
         print("codex 실행 파일을 찾지 못했다", file=sys.stderr)
         sys.exit(1)
     print("Codex 훅 신뢰 등록: 5개")
+elif cmd == "web-install" and os.environ.get("WEB_LOG"):
+    # 웹 파일 시험: 받은 인자를 남기고 실제 서버의 web-install을 쓴다(WEB_FAIL이면 그 코드로 실패)
+    with open(os.environ["WEB_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(sys.argv[2:]) + "\\n")
+    if os.environ.get("WEB_FAIL"):
+        sys.exit(int(os.environ["WEB_FAIL"]))
+    sys.path.insert(0, os.environ["REAL_SHELTIE"])
+    import sheltie
+    sys.exit(sheltie.cmd_web_install(sys.argv[2:]))
 elif cmd == "run":
     open(os.environ["ARGV_OUT"], "w").write(json.dumps(sys.argv[1:]))
     sys.exit(int(os.environ.get("RUN_RC", "0")))
@@ -1235,6 +1244,125 @@ for _n in [n for n in dir(InstallPs1Test) if n.startswith("test_")]:
     setattr(InstallPs1UpdateTest, _n, None)  # 상속된 기존 테스트는 InstallPs1Test에서 이미 돈다
 
 
+@unittest.skipUnless(PS and os.name == "nt", "Windows PowerShell이 없다(Windows에서만 돈다)")
+class InstallPs1WebTest(InstallPs1UpdateTest):
+    """웹 화면 파일(%LOCALAPPDATA%\\sheltie\\web): install.sh의 InstallWebTest와 같은 경우. 부모 테스트는 비운다."""
+
+    def setUp(self):
+        super().setUp()
+        self.web_log = os.path.join(self.tmp, "web.log")
+        self.web = os.path.join(self.local, "sheltie", "web")
+        self.fresh = os.path.join(self.tmp, "fresh")
+        os.makedirs(self.fresh)
+        self.fresh_src = os.path.join(self.fresh, "sheltie.py")
+        with open(self.fresh_src, "w", encoding="utf-8") as f:
+            f.write(versioned_stub("1.0.0"))
+        self.make_web(os.path.join(self.fresh, "web"), "v0")
+
+    def make_web(self, d, tag):
+        os.makedirs(os.path.join(d, "fonts"), exist_ok=True)
+        for rel, text in (("index.html", "<html>%s" % tag), ("app.js", tag), ("mock.js", "mock"),
+                          ("fonts/A.woff2", "font" + tag)):
+            with open(os.path.join(d, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        return d
+
+    def run_install(self, *args, **extra):
+        extra.setdefault("WEB_LOG", self.web_log)
+        extra.setdefault("REAL_SHELTIE", os.path.join(ROOT, "server"))
+        return super().run_install(*args, **extra)
+
+    def web_files(self, d=None):
+        d = d or self.web
+        out = {}
+        for root, _, fs in os.walk(d):
+            for n in fs:
+                out[os.path.relpath(os.path.join(root, n), d).replace(os.sep, "/")] = read(os.path.join(root, n))
+        return out
+
+    def web_calls(self):
+        return [json.loads(l) for l in read(self.web_log).splitlines()] if os.path.exists(self.web_log) else []
+
+    def install_fresh(self):
+        r = self.run_install(SHELTIE_SRC=self.fresh_src, SHELTIE_SKIP_TAILSCALE="1")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        open(self.log, "w").close()
+        open(self.web_log, "w").close()
+
+    V0 = {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"}
+
+    def test_fresh_install_copies_web_without_mock(self):
+        self.install_fresh()
+        self.assertEqual(self.web_files(), self.V0)
+
+    def test_update_with_server_checked_web_replaces_it(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.web_files(), {"index.html": "<html>v1", "app.js": "v1", "fonts/A.woff2": "fontv1"})
+        self.assertEqual(self.web_files(self.web + ".prev"), self.V0)  # 감시가 끝날 때까지 남긴다(startup_guard·settle)
+        self.assertEqual(self.web_calls(), [["--dir", self.web, "--from-dir", newweb, "--keep-prev"]])
+
+    def test_update_success_without_web_before_leaves_empty_marker(self):
+        self.install_old()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(os.listdir(self.web + ".prev"), [])
+
+    def test_update_rollback_removes_web_that_was_not_there(self):
+        self.install_old()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        broken = self.write_src("broken.py", versioned_stub("1.0.1", broken=True))
+        r = self.update(broken, SHELTIE_WEB=newweb, SHELTIE_UPDATE_WAIT="4")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.web))
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+
+    def test_next_update_drops_stale_web_prev(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        self.assertEqual(self.update(SHELTIE_WEB=newweb).returncode, 0)
+        self.assertTrue(os.path.isdir(self.web + ".prev"))
+        r = self.update(self.write_src("newer.py", versioned_stub("1.0.2")), WEB_FAIL="3")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+        self.assertEqual(self.web_files(), {"index.html": "<html>v1", "app.js": "v1", "fonts/A.woff2": "fontv1"})
+
+    def test_update_rollback_restores_old_web(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        broken = self.write_src("broken.py", versioned_stub("1.0.1", broken=True))
+        r = self.update(broken, SHELTIE_WEB=newweb, SHELTIE_UPDATE_WAIT="4")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertEqual(self.web_files(), self.V0)
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+
+    def test_update_web_failure_changes_nothing(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb, WEB_FAIL="1")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertEqual(read(self.server_path()), read(self.fresh_src))
+        self.assertEqual(self.web_files(), self.V0)
+        self.assertEqual(read_json(self.status_path)["result"], "failed")
+
+    def test_update_from_old_server_fetches_from_manifest(self):
+        self.install_fresh()
+        r = self.update(WEB_FAIL="1")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.web_files(), self.V0)
+        self.assertEqual(read_json(self.status_path)["result"], "ok")
+        self.assertEqual(self.web_calls(), [[
+            "--dir", self.web, "--manifest",
+            "https://github.com/hyperfocuslab/sheltie/releases/latest/download/manifest.json", "--keep-prev"]])
+
+
+for _n in [n for n in dir(InstallPs1UpdateTest) if n.startswith("test_")]:
+    setattr(InstallPs1WebTest, _n, None)  # 업데이트 시험은 InstallPs1UpdateTest에서 이미 돈다
+
+
 WRAP_BEGIN = "# >>> sheltie: claude >>>"
 WRAP_END = "# <<< sheltie: claude <<<"
 FAKE_ECHO_CMD = '@echo off\r\necho %~n0 %*>>"%FAKE_LOG%"\r\nexit /b %FAKE_RC%\r\n'
@@ -1674,6 +1802,28 @@ class InstallPs1StaticTest(unittest.TestCase):
         self.assertNotIn("&&", t)
         self.assertNotIn("??", t)
         self.assertNotRegex(t, r"\?\s[^\n]*\s:\s")  # 삼항 연산자
+
+    def test_web_files_handled_like_mac_installer(self):
+        # Windows에서 못 돌리는 맥에서도 웹 파일 경로의 뼈대는 확인한다(동작 시험은 InstallPs1WebTest, Windows)
+        t = read(INSTALL)
+        fail = t[t.index("function Update-Fail"):t.index("function Update-Main")]
+        self.assertIn("Web-Rollback", fail)
+        upd = t[t.index("function Update-Main"):]
+        upd = upd[:upd.index("\n  try {\n")]
+        self.assertIn("$env:SHELTIE_WEB", upd)
+        self.assertIn("'--from-dir', $webSrc, '--keep-prev'", upd)
+        self.assertIn("'--manifest', $webMan, '--keep-prev'", upd)
+        self.assertIn('Remove-Item -LiteralPath "$WEB_DIR.prev" -Recurse', upd)
+        # 되돌리기는 서버 파일을 되돌린 뒤 웹 파일도
+        rb = upd[upd.index("upd_rb_copy"):]
+        self.assertIn("Web-Rollback", rb[:200])
+        # 웹 파일은 포트가 빈 뒤(서버를 멈춘 뒤), 서버 파일을 두기 전에
+        self.assertLess(upd.index("upd_portbusy"), upd.index("Web-Install $src"))
+        self.assertLess(upd.index("Web-Install $src"), upd.index("upd_place"))
+        self.assertIn("Show-WebUrl", t)
+        self.assertIn("$WEB_DIR = Join-Path $DATA 'web'", t)
+        m = messages()
+        self.assertIn("http://localhost:{0}/", m["web_fallback"])
 
     def test_no_personal_strings(self):
         for p in (INSTALL, TEMPLATE):

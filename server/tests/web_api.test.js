@@ -1,0 +1,93 @@
+// PC 웹 화면의 server/web/api.js 최소 시험: node --test server/tests/web_api.test.js
+const test = require("node:test");
+const assert = require("node:assert");
+const A = require("../web/api.js");
+
+function mem() { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: (k) => { delete m[k]; }, m }; }
+function fakeFetch(handler) {
+  const calls = [];
+  const f = async (url, init) => {
+    calls.push({ url, init });
+    const r = await handler(url, init);
+    return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.body };
+  };
+  f.calls = calls;
+  return f;
+}
+
+test("토큰은 인증 API가 200일 때만 저장하고 URL에는 넣지 않는다", async () => {
+  const storage = mem();
+  const f = fakeFetch((url, init) => ({ status: init.headers.Authorization === "Bearer good" ? 200 : 401, body: { terminals: [] } }));
+  const c = A.createClient({ fetch: f, storage });
+  await assert.rejects(() => c.login("bad"), (e) => e.unauthorized);
+  assert.equal(storage.getItem(A.TOKEN_KEY), null);
+  await c.login("  good  ");
+  assert.equal(storage.getItem(A.TOKEN_KEY), "good");
+  assert.ok(f.calls.every((x) => !x.url.includes("good") && !x.url.includes("bad")));
+  assert.equal(f.calls[1].init.headers.Authorization, "Bearer good");
+});
+
+test("이후 401이면 저장된 토큰을 지우고 콜백을 부른다", async () => {
+  const storage = mem();
+  storage.setItem(A.TOKEN_KEY, "old");
+  let called = 0;
+  const c = A.createClient({ fetch: fakeFetch(() => ({ status: 401, body: { error: "unauthorized" } })), storage, onUnauthorized: () => called++ });
+  assert.ok(c.hasToken());
+  await assert.rejects(() => c.terminals(), (e) => e.unauthorized);
+  assert.equal(storage.getItem(A.TOKEN_KEY), null);
+  assert.equal(called, 1);
+});
+
+test("요청 모양: 한도·대화·카드 답·새 세션", async () => {
+  const f = fakeFetch(() => ({ status: 200, body: {} }));
+  const c = A.createClient({ fetch: f, storage: mem() });
+  await c.usage(); await c.transcript("h1", 50); await c.answerPrompt("h1", "pid", { option_index: 1 });
+  await c.createAgent("agy", "Documents/x", "hi"); await c.cancel("h1");
+  const got = f.calls.map((x) => `${x.init.method} ${x.url}`);
+  assert.deepEqual(got, [
+    "GET /api/usage?range=today", "GET /api/terminals/h1/transcript?limit=50", "POST /api/terminals/h1/prompt/answer",
+    "POST /api/agents", "POST /api/terminals/h1/cancel"]);
+  assert.deepEqual(JSON.parse(f.calls[2].init.body), { prompt_id: "pid", option_index: 1 });
+  assert.deepEqual(JSON.parse(f.calls[3].init.body), { agent: "agy", path: "Documents/x", prompt: "hi" });
+});
+
+test("오류 코드는 폰 앱과 같은 뜻의 한국어로", async () => {
+  const mk = (status, error) => A.createClient({ fetch: fakeFetch(() => ({ status, body: { error } })), storage: mem() });
+  const text = async (status, error) => { try { await mk(status, error).createAgent("agy", "", ""); } catch (e) { return A.errorText(e); } };
+  assert.match(await text(400, "installing"), /설치하는 중/);
+  assert.match(await text(400, "prompt_required"), /첫 지시/);
+  assert.match(await text(502, "acp_failed"), /시작하지 못했어요/);
+  assert.match(await text(400, "not_installed"), /설치돼 있지 않아요/);
+  assert.equal(await text(500, "internal"), "서버 오류");
+  assert.equal(await text(409, "hc_refused"), "처리하지 못했어요.");
+  const down = A.createClient({ fetch: async () => { throw new TypeError("x"); }, storage: mem() });
+  await assert.rejects(() => down.terminals(), (e) => e.network && A.errorText(e) === "연결에 실패했어요.");
+});
+
+test("목록: 요청 대기 폴더가 위, 새 답은 안 본 done 만", () => {
+  const T = (id, state, rel, ms) => A.normalizeTerminal({ id, title: id, state, status: { state }, cwd_rel: rel, status_ms: ms, caps: ["send"] });
+  const list = [T("a", "idle", "x"), T("b", "working", "y"), T("c", "blocked", "z"), T("d", "blocked", "y")];
+  const g = A.groupSessions(list);
+  assert.deepEqual(g.map((x) => x.rel), ["y", "z", "x"]);
+  assert.deepEqual(g[0].items.map((t) => t.id), ["d", "b"]);
+  const done = T("e", "done", "x", 5);
+  assert.ok(A.isUnseen(done, {}));
+  assert.ok(!A.isUnseen(done, { e: 5 }));
+  assert.ok(!A.isUnseen(T("f", "idle", "x", 5), {}));
+});
+
+test("폴링은 겹치지 않고 숨겨진 탭은 건너뛴다", async () => {
+  const q = []; let hidden = false, runs = 0, release;
+  const p = A.makePoller(() => { runs++; return new Promise((r) => { release = r; }); }, 1000, { setTimeout: (f) => { q.push(f); return q.length; }, clearTimeout: () => {}, isHidden: () => hidden });
+  p.start(); p.start();
+  assert.equal(runs, 1);
+  p.now();                       // 진행 중이면 새로 시작하지 않는다
+  assert.equal(runs, 1);
+  release(); await new Promise((r) => setImmediate(r));
+  assert.equal(q.length, 1);
+  hidden = true; await q.shift()();
+  assert.equal(runs, 1);         // 숨겨진 동안은 호출 안 함
+  hidden = false; await (async () => { const f = q.shift(); f(); })();
+  assert.equal(runs, 2);
+  p.stop();
+});

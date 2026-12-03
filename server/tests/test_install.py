@@ -31,6 +31,15 @@ elif cmd == "codex-trust":
         print("codex 실행 파일을 찾지 못했다", file=sys.stderr)
         sys.exit(1)
     print("Codex 훅 신뢰 등록: 5개")
+elif cmd == "web-install" and os.environ.get("WEB_LOG"):
+    # 웹 파일 시험: 받은 인자를 남기고 실제 서버의 web-install을 쓴다(WEB_FAIL이면 그 코드로 실패)
+    with open(os.environ["WEB_LOG"], "a") as f:
+        f.write(" ".join(sys.argv[2:]) + "\\n")
+    if os.environ.get("WEB_FAIL"):
+        sys.exit(int(os.environ["WEB_FAIL"]))
+    sys.path.insert(0, os.environ["REAL_SHELTIE"])
+    import sheltie
+    sys.exit(sheltie.cmd_web_install(sys.argv[2:]))
 '''
 
 FAKE_SH = '#!/bin/sh\necho "$(basename "$0") $*" >> "$FAKE_LOG"\n%s\n'
@@ -1562,6 +1571,187 @@ OLD_LABEL = "com.hyperfocuslab.herdr-remote"  # 이전 설치 이름: 옮기기 
 
 
 @unittest.skipIf(os.name == "nt", "맥 전용")
+class InstallWebTest(InstallUpdateTest):
+    """웹 화면 파일(설치 폴더 web/): 새 설치는 서버 파일 옆 web/에서, 업데이트는 SHELTIE_WEB(서버가 해시 확인)에서,
+    없으면 매니페스트에서(웹 파일을 모르는 예전 서버). 실패·되돌리기 때 웹 파일도 이전대로. 부모 테스트는 비운다."""
+
+    def setUp(self):
+        super().setUp()
+        self.web_log = os.path.join(self.tmp, "web.log")
+        self.web = os.path.join(self.home, ".local/share/sheltie/web")
+        self.fresh = os.path.join(self.tmp, "fresh")
+        os.makedirs(self.fresh)
+        self.fresh_src = os.path.join(self.fresh, "sheltie.py")
+        with open(self.fresh_src, "w") as f:
+            f.write(versioned_stub("1.0.0"))
+        self.make_web(os.path.join(self.fresh, "web"), "v0")
+
+    def make_web(self, d, tag):
+        os.makedirs(os.path.join(d, "fonts"), exist_ok=True)
+        for rel, text in (("index.html", "<html>%s" % tag), ("app.js", tag), ("mock.js", "mock"),
+                          ("fonts/A.woff2", "font" + tag)):
+            with open(os.path.join(d, rel), "w") as f:
+                f.write(text)
+        return d
+
+    def run_install(self, *args, **extra):
+        extra.setdefault("WEB_LOG", self.web_log)
+        extra.setdefault("REAL_SHELTIE", os.path.join(ROOT, "server"))
+        return super().run_install(*args, **extra)
+
+    def web_files(self, d=None):
+        d = d or self.web
+        out = {}
+        for root, _, fs in os.walk(d):
+            for n in fs:
+                out[os.path.relpath(os.path.join(root, n), d)] = read(os.path.join(root, n))
+        return out
+
+    def web_calls(self):
+        return read(self.web_log).splitlines() if os.path.exists(self.web_log) else []
+
+    def install_fresh(self):
+        r = self.run_install(SHELTIE_SRC=self.fresh_src)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        open(self.log, "w").close()
+        open(self.web_log, "w").close()
+        return r
+
+    def test_fresh_install_copies_web_without_mock(self):
+        self.install_fresh()
+        self.assertEqual(self.web_files(), {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+
+    def test_fresh_install_without_web_dir_still_installs(self):
+        r = self.run_install(SHELTIE_SRC=self.old_src)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.web))
+        self.assertEqual(self.web_calls(), [])
+
+    def test_fresh_install_web_failure_is_only_a_warning(self):
+        r = self.run_install(SHELTIE_SRC=self.fresh_src, WEB_FAIL="1")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("웹 화면 파일을 두지 못했다", r.stderr)
+        self.assertFalse(os.path.exists(self.web))
+
+    def test_update_with_server_checked_web_replaces_it(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.web_files(), {"index.html": "<html>v1", "app.js": "v1", "fonts/A.woff2": "fontv1"})
+        # 이전 웹 파일은 감시 시간이 끝날 때까지 남긴다(그 사이 서버가 되돌려지면 웹 파일도 되돌린다: startup_guard)
+        self.assertEqual(self.web_files(self.web + ".prev"),
+                         {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+        self.assertEqual(self.status()["result"], "ok")
+        self.assertEqual(self.web_calls(), ["--dir %s --from-dir %s --keep-prev" % (self.web, newweb)])
+
+    def test_update_success_without_web_before_leaves_empty_marker(self):
+        self.install_old()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(os.listdir(self.web + ".prev"), [])  # 되돌릴 때 web/을 지우라는 표시
+
+    def test_next_update_drops_stale_web_prev(self):
+        # 지난 업데이트가 남긴 web.prev는 이번 업데이트 것이 아니다: 웹 파일을 안 바꾸는 업데이트도 시작할 때 지운다
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        self.assertEqual(self.update(SHELTIE_WEB=newweb).returncode, 0)
+        self.assertTrue(os.path.isdir(self.web + ".prev"))
+        r = self.update(self.write_src("newer.py", versioned_stub("1.0.2")), WEB_FAIL="3")  # 릴리스에 웹 파일 없음
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.lexists(self.web + ".prev"))
+        self.assertEqual(self.web_files(), {"index.html": "<html>v1", "app.js": "v1", "fonts/A.woff2": "fontv1"})
+
+    def test_update_rollback_restores_old_web(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb, BROKEN="1.0.1")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertEqual(read(self.server), read(self.fresh_src))
+        self.assertEqual(self.web_files(), {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+
+    def test_update_rollback_removes_web_that_was_not_there(self):
+        self.install_old()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        r = self.update(SHELTIE_WEB=newweb, BROKEN="1.0.1")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.web))
+        self.assertFalse(os.path.lexists(self.web + ".prev"))
+
+    def test_update_web_failure_changes_nothing(self):
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        for env in ({"WEB_FAIL": "1"}, {"SHELTIE_WEB": os.path.join(self.tmp, "nope")}):
+            r = self.update(SHELTIE_WEB=env.get("SHELTIE_WEB", newweb), **{k: v for k, v in env.items()
+                                                                            if k != "SHELTIE_WEB"})
+            self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+            self.assertEqual(read(self.server), read(self.fresh_src))
+            self.assertFalse(os.path.exists(self.server + ".prev"))
+            self.assertEqual(self.web_files(), {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+            st = self.status()
+            self.assertEqual((st["result"], st["transient"]), ("failed", True))
+            self.assertFalse(any(x.startswith("launchctl") for x in self.calls()))
+
+    def test_update_failure_after_web_placed_restores_web(self):
+        # 웹 파일을 둔 뒤 서버 보관(cp .prev)이 실패해도 웹 파일은 이전대로
+        self.install_fresh()
+        newweb = self.make_web(os.path.join(self.tmp, "upd", "web"), "v1")
+        self.fake("cp", 'case "$*" in *sheltie.py.prev*) exit 1;; esac; exec /bin/cp "$@"')
+        r = self.update(SHELTIE_WEB=newweb)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn("지금 서버를 보관하지 못했다", r.stderr)
+        self.assertEqual(self.web_files(), {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+        self.assertFalse(os.path.exists(self.web + ".prev"))
+
+    def test_update_from_old_server_fetches_from_manifest(self):
+        # 예전 서버는 SHELTIE_WEB을 주지 않는다: 새 서버 파일이 매니페스트(설정 update_url, 없으면 릴리스)에서 받는다
+        self.install_fresh()
+        r = self.update(WEB_FAIL="1")  # 매니페스트를 받지 못함
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("웹 화면 파일을 받지 못해 이전대로 둔다", r.stderr)
+        self.assertEqual(self.status()["result"], "ok")
+        self.assertEqual(self.web_files(), {"index.html": "<html>v0", "app.js": "v0", "fonts/A.woff2": "fontv0"})
+        self.assertEqual(self.web_calls(), [
+            "--dir %s --manifest https://github.com/hyperfocuslab/sheltie/releases/latest/download/manifest.json "
+            "--keep-prev" % self.web])
+        cfg = os.path.join(self.cfg_dir, "config.json")
+        c = read_json(cfg)
+        c["update_url"] = "/srv/rel/manifest.json"
+        with open(cfg, "w") as f:
+            json.dump(c, f)
+        open(self.web_log, "w").close()
+        r = self.update(self.write_src("newer.py", versioned_stub("1.0.2")), WEB_FAIL="3")  # 릴리스에 웹 파일 없음
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("웹 화면 파일을 받지 못해", r.stderr)
+        self.assertEqual(self.web_calls(), ["--dir %s --manifest /srv/rel/manifest.json --keep-prev" % self.web])
+
+    def test_update_dry_run_mentions_web(self):
+        self.install_fresh()
+        r = self.run_install("--update", "--dry-run", SHELTIE_SRC=self.new_src, SHELTIE_WEB="/x/web")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("+ 웹 화면 파일 /x/web -> %s" % self.web, r.stdout)
+        self.assertEqual(self.web_calls(), [])
+
+    def test_install_prints_web_address_not_token(self):
+        # 실제 서버의 web 명령: 주소만, 토큰은 없다
+        cfg_dir = os.path.join(self.tmp, "cfgweb")
+        os.makedirs(cfg_dir)
+        cfgp = os.path.join(cfg_dir, "config.json")
+        with open(cfgp, "w") as f:
+            json.dump({"token": "tok-0123456789abcdefghijkl", "port": 8795}, f)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "server", "sheltie.py"), "web"], capture_output=True,
+                           text=True, timeout=30, env={"HOME": self.home, "PATH": "/usr/bin:/bin",
+                                                       "SHELTIE_CONFIG": cfgp, "SHELTIE_LOG": os.path.join(self.tmp, "l")})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("http://localhost:8795/", p.stdout)
+        self.assertNotIn("tok-0123456789abcdefghijkl", p.stdout + p.stderr)
+        self.assertIn("web", read(INSTALL).split("# PC 웹 화면 주소", 1)[1][:200])
+
+
+@unittest.skipIf(os.name == "nt", "맥 전용")
 class InstallMigrateTest(InstallTest):
     """이전 설치(옛 경로)가 있는 가짜 HOME에서 설치·해제. 부모 테스트는 상속만 하므로 비운다."""
 
@@ -2064,6 +2254,8 @@ for _n in [n for n in dir(InstallTest) if n.startswith("test_")]:
     setattr(InstallMigrateTest, _n, None)
     setattr(InstallUpdateTest, _n, None)
     setattr(InstallWrapClaudeTest, _n, None)
+for _n in [n for n in dir(InstallUpdateTest) if n.startswith("test_")]:
+    setattr(InstallWebTest, _n, None)  # 업데이트 시험은 InstallUpdateTest에서 이미 돈다
 
 
 if __name__ == "__main__":

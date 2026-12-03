@@ -765,7 +765,8 @@ class NoHcTests(unittest.TestCase):
                 self.assertEqual([t["id"] for t in app.api_terminals()["terminals"]], ["h887cb1b3a97b"])
                 with self.assertRaises(hr.ApiError) as e:
                     app.api_agents({"path": ""})
-                self.assertEqual((e.exception.code, e.exception.body), (409, {"error": "unsupported"}))
+                # hc가 없으면 Claude Code는 ACP로 연다: ACP는 첫 지시가 있어야 한다
+                self.assertEqual((e.exception.code, e.exception.body), (400, {"error": "prompt_required"}))
                 with self.assertRaises(hr.ApiError) as e:
                     app.api_screen("t1", None)
                 self.assertEqual(e.exception.code, 404)

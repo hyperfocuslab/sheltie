@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -141,6 +142,9 @@ class HttpTests(unittest.TestCase):
         touch_exe(self.bin, "claude")
         touch_exe(self.bin, "codex")
         self.app, self.hc, _ = make_app(self.tmp, home=self.home)
+        w = mock.patch.object(hr, "warm_subscriptions", lambda: None)  # 실제 한도 조회(명령·네트워크)를 띄우지 않는다
+        w.start()
+        self.addCleanup(w.stop)
         self.hc.agent_calls = []
         hc = self.hc
 
