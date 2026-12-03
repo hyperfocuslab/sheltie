@@ -141,7 +141,7 @@ class AcpModeTests(unittest.TestCase):
         app.acp = acp
         self.assertEqual(app._status("t1", "agy", None)["permission_mode"], "acceptEdits")
         self.assertIsNone(app._status("t2", "agy", None))
-        self.assertIsNone(app._status("t1", "opencode", None))
+        self.assertEqual(app._status("t1", "opencode", None)["permission_mode"], "acceptEdits")  # ACP 연결이면 에이전트 무관
 
     def test_failure_is_null(self):
         app = object.__new__(hr.App)  # acp 없음 → 예외 → None
