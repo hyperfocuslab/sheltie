@@ -18,6 +18,7 @@
   // 폰 앱(Api.kt)과 같은 뜻의 한국어. 모르는 코드는 "서버 오류".
   const MESSAGES = {
     installing: "PC가 에이전트를 설치하는 중입니다. 잠시 뒤에 다시 시도해 주세요.",
+    prompt_unsupported: "이 에이전트는 첫 지시를 받지 못해요. 칸을 비우고 시작한 뒤 메시지로 보내 주세요.",
     prompt_required: "이 PC에서는 첫 지시가 있어야 시작할 수 있습니다.",
     acp_failed: "에이전트를 시작하지 못했습니다. PC의 로그인과 설치를 확인해 주세요.",
     not_installed: "PC에 이 에이전트가 설치돼 있지 않습니다.",
@@ -111,7 +112,7 @@
     const ms = t.status_ms;
     const since = st === "blocked" && typeof t.blocked_since === "number" ? t.blocked_since : (typeof ms === "number" && ms > 1.5e12 ? ms : null);
     return {
-      id: t.id, title: (t.title || t.name || t.id), agent_kind: t.agent_kind || "claude", state: st,
+      id: t.id, title: (t.title || t.name || t.id), agent_kind: t.agent_kind || "claude", agent: t.agent || null, state: st,
       ask: (t.status && t.status.kind) || null, cwd_rel: typeof t.cwd_rel === "string" ? t.cwd_rel : null, branch: t.branch || null,
       caps: Array.isArray(t.caps) ? t.caps : [], since, status_ms: ms == null ? null : ms,
     };

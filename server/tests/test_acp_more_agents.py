@@ -1,0 +1,681 @@
+"""CLI 자체 ACP로 여는 Gemini·Copilot·Cursor·OpenCode·Qwen과 로컬 모델 OpenCode(opencode-local): 시작·권한 카드·
+멈춤, 우회 모드·설정 guard, 자식 환경(종량제 키 빼기·OpenCode 권한 ask), catalog(prompt·prompt_required·needs_hc),
+훅 중복, 기록 찾기·맥락 크기, 복원, GPU 중개기 임대(가짜 중개기). 가짜 ACP(fixtures/fake_acp_agent.py, FAKE_ACP_STYLE)의
+메시지 모양은 2026-12-03 실측(_scratch/herdr-remote/acp-test/multi/*.jsonl)을 따른다."""
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_acp_agents as ta  # noqa: E402
+import test_hook_backend as hb  # noqa: E402
+from test_hook_backend import load, wait_for  # noqa: E402
+
+hr = hb.hr
+UUID = "1c875330-eb44-414b-a4e0-3056c3361c64"
+OC_SID = "ses_dc4f0d85fffeE03P2NOBQzjh09"
+CLI = {"gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode": "opencode", "qwen": "qwen"}
+ARGS = {"gemini": ["--acp"], "copilot": ["--acp"], "cursor": ["acp"], "opencode": ["acp"], "qwen": ["--acp"],
+        "opencode-local": ["acp"]}
+ALLOW = {"gemini": "proceed_once", "copilot": "allow_once", "cursor": "proceed_once", "opencode": "once",
+         "qwen": "proceed_once", "opencode-local": "once"}
+DENY = {"gemini": "cancel", "copilot": "reject_once", "cursor": "cancel", "opencode": "reject", "qwen": "cancel",
+        "opencode-local": "reject"}
+APP = {"gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode": "opencode", "qwen": "qwen-code",
+       "opencode-local": "opencode"}
+SECRET = "sk-local-secret-123"
+PAID_KEYS = {"GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g2", "GOOGLE_GENAI_USE_VERTEXAI": "1",
+             "GOOGLE_APPLICATION_CREDENTIALS": "/x.json", "CURSOR_API_KEY": "c", "OPENAI_BASE_URL": "http://x",
+             "OPENAI_MODEL": "m", "DASHSCOPE_API_KEY": "d", "OPENROUTER_API_KEY": "o",
+             "AWS_BEARER_TOKEN_BEDROCK": "b", "GITHUB_TOKEN": "gh"}
+
+
+def style_of(agent):
+    return "opencode" if agent == "opencode-local" else agent
+
+
+def sid_of(agent):
+    return OC_SID if agent in ("opencode", "opencode-local") else UUID
+
+
+class MoreBase(ta.AcpAgentBase):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, PAID_KEYS)
+        env.start()
+        self.addCleanup(env.stop)
+        for exe in CLI.values():
+            self.script(exe, '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, ta.FAKE))
+        self.script("amp", "#!/bin/sh\nexit 0\n")
+        self.script("grok", "#!/bin/sh\nexit 0\n")
+        self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
+        self.keychain_calls = []
+        self.logged = []
+        test = self
+
+        class Grab(hr.logging.Handler):
+            def emit(self, record):
+                test.logged.append(record.getMessage())
+        h = Grab(level=hr.logging.DEBUG)
+        hr.log.addHandler(h)
+        old = hr.log.level
+        hr.log.setLevel(hr.logging.DEBUG)
+        self.addCleanup(hr.log.setLevel, old)
+        self.addCleanup(hr.log.removeHandler, h)
+
+        def keychain(argv, **kw):
+            self.keychain_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=SECRET + "\n", stderr="")
+        self.app.acp.keychain_run = keychain
+
+    def use(self, agent, **extra):
+        """이 시험의 가짜 에이전트 모양(세션 id·FAKE_ACP_STYLE)."""
+        env = dict({"FAKE_ACP_STYLE": style_of(agent), "FAKE_ACP_SID": sid_of(agent)}, **extra)
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.tid = hr.hook_session_tid(sid_of(agent))
+        self.sid = sid_of(agent)
+
+    def local_cfg(self, **over):
+        cfg = {"model": "qwen3.8-flash", "base_url": "http://127.0.0.1:9/v1", "context": 32768,
+               "api_key_keychain": {"service": "svc", "account": "acct"}}
+        cfg.update(over)
+        self.app.cfg["local_model"] = {k: v for k, v in cfg.items() if v is not None}
+
+    def go(self, agent, prompt):
+        code, res = self.req("POST", "/api/agents", {"agent": agent, "path": "proj", "prompt": prompt})
+        self.assertEqual((code, res), (200, {"id": self.tid}))
+
+    def fin(self):
+        wait_for(lambda: self.status(self.tid)["state"] == "done")
+        wait_for(lambda: not self.app.acp.busy(self.tid))
+
+    def say(self, text):
+        return self.req("POST", "/api/terminals/%s/send" % self.tid, {"text": text})
+
+    def row(self):
+        return [t for t in self.req("GET", "/api/terminals")[1]["terminals"] if t["id"] == self.tid][0]
+
+
+class FlowTests(MoreBase):
+    """에이전트마다: 시작 → 권한 카드 허용(그 에이전트의 실제 optionId) → 이어 말하기 거절 → 멈춤(cancelled)."""
+
+    def flow(self, agent):
+        self.use(agent)
+        self.go(agent, "perm")
+        start = self.entries(event="start")[0]
+        self.assertEqual(start["argv"], ARGS[agent])
+        drop = set(hr.ACP_AGENTS[agent]["drop_env"])
+        for k in PAID_KEYS:  # 그 에이전트의 종량제 키만 빠지고 나머지 환경은 그대로
+            self.assertEqual(start["env"][k], None if k in drop else PAID_KEYS[k], (agent, k))
+        p = self.blocked(self.tid)
+        self.assertEqual(p["kind"], "approval")
+        self.assertIn("printf 'ok' > hello.txt", p["body"])
+        self.assertEqual(self.status(self.tid)["app"], APP[agent])
+        self.assertEqual(self.answer(self.tid, {"action": "approve", "prompt_id": p["id"]})[0], 200)
+        wait_for(lambda: self.outcomes() == [{"outcome": "selected", "optionId": ALLOW[agent]}])
+        self.fin()
+        self.assertEqual(self.say("perm")[0], 200)
+        p = wait_for(lambda: (self.app.hooks.current_prompt(self.tid) or {}).get("id") not in (None, p["id"])
+                     and self.app.hooks.current_prompt(self.tid))
+        self.assertEqual(self.answer(self.tid, {"action": "reject", "prompt_id": p["id"]})[0], 200)
+        wait_for(lambda: self.outcomes()[1:] == [{"outcome": "selected", "optionId": DENY[agent]}])
+        self.fin()
+        self.assertEqual(self.say("slow")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 3)
+        self.assertIn("cancel", self.row()["caps"])
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % self.tid)[0], 200)
+        wait_for(lambda: self.entries("session/cancel"))
+        self.fin()
+        self.assertEqual(len({r["pid"] for r in self.entries(event="start")}), 1)  # 살아 있는 프로세스를 다시 쓴다
+        self.assertEqual([p for p in self.pusher.payloads if p.get("state") == "done"][-1:] != [], True)
+        return start
+
+    def test_gemini(self):
+        self.flow("gemini")
+
+    def test_copilot(self):
+        self.flow("copilot")
+
+    def test_cursor(self):
+        self.flow("cursor")
+
+    def test_opencode_permission_ask_env_and_unknown_request(self):
+        start = self.flow("opencode")
+        conf = json.loads(start["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(conf, {"permission": {"edit": "ask", "bash": "ask", "webfetch": "ask"}})
+        # 허용 뒤 OpenCode가 보내는 fs/write_text_file: method not found로 답한다(그래도 턴은 끝난다)
+        r = [e for e in self.entries(event="reply") if e["method"] == "fs/write_text_file"]
+        self.assertEqual(r[0]["error"]["code"], -32601)
+
+    def test_qwen_switches_auto_mode_and_answers_unknown_request(self):
+        self.flow("qwen")
+        self.assertEqual(self.entries("session/set_mode")[0]["params"], {"sessionId": UUID, "modeId": "default"})
+        r = [e for e in self.entries(event="reply") if e["method"] == "craft/drainMidTurnQueue"]
+        self.assertEqual(r[0]["error"]["code"], -32601)
+
+    def test_opencode_local(self):
+        self.local_cfg()
+        start = self.flow("opencode-local")
+        conf = json.loads(start["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(conf["model"], "sheltie-local/qwen3.8-flash")
+        prov = conf["provider"]["sheltie-local"]
+        self.assertEqual(prov["npm"], "@ai-sdk/openai-compatible")
+        self.assertEqual(prov["options"], {"baseURL": "http://127.0.0.1:9/v1", "apiKey": SECRET})
+        self.assertEqual(prov["models"]["qwen3.8-flash"]["limit"], {"context": 32768, "output": 8192})
+        self.assertEqual(conf["permission"], {"edit": "ask", "bash": "ask", "webfetch": "ask"})
+        self.assertEqual(start["env"]["OPENAI_API_KEY"], None)
+        self.assertEqual(self.keychain_calls[0][1:], ["find-generic-password", "-s", "svc", "-a", "acct", "-w"])
+        self.assertEqual(self.app.hooks.get(self.tid)["agent"], "opencode-local")
+        # 키는 세션 목록 파일에 남지 않는다
+        with open(os.path.join(self.tmp, hr.ACP_STATE_FILE), encoding="utf-8") as f:
+            raw = f.read()
+        self.assertNotIn(SECRET, raw)
+        self.assertNotIn(SECRET, "\n".join(self.logged))
+        self.assertEqual(json.loads(raw)["sessions"][self.tid]["agent"], "opencode-local")
+
+
+class GuardTests(MoreBase):
+    def refused(self, agent):
+        code, res = self.req("POST", "/api/agents", {"agent": agent, "path": "proj", "prompt": "안녕"})
+        self.assertEqual((code, res["error"]), (502, "acp_failed"))
+        self.assertEqual(self.entries("session/prompt"), [])
+        self.assertEqual(self.app.hooks.sessions, {})
+
+    def test_copilot_autopilot_and_allow_all_switched(self):
+        self.use("copilot", FAKE_ACP_MODE=ta_mode("autopilot"), FAKE_ACP_ALLOW_ALL="on")
+        self.go("copilot", "안녕")
+        self.assertEqual(self.entries("session/set_mode")[0]["params"],
+                         {"sessionId": UUID, "modeId": ta_mode("agent")})
+        self.assertEqual(self.entries("session/set_config_option")[0]["params"],
+                         {"sessionId": UUID, "configId": "allow_all", "value": "off"})
+        wait_for(lambda: self.entries("session/prompt"))
+        meths = [r["method"] for r in self.entries() if r.get("event") == "in"]
+        self.assertLess(meths.index("session/set_config_option"), meths.index("session/prompt"))
+        self.fin()
+
+    def test_copilot_allow_all_off_untouched_auto_switched(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertEqual(self.entries("session/set_config_option"), [])
+        self.assertEqual(self.entries("session/set_mode"), [])
+        # 다시 열 때(session/load) allow_all이 auto면 끈다
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        with mock.patch.dict(os.environ, {"FAKE_ACP_ALLOW_ALL": "auto"}):
+            self.assertEqual(self.say("둘")[0], 200)
+            wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.assertEqual(self.entries("session/set_config_option")[0]["params"]["value"], "off")
+        self.fin()
+
+    def test_start_respawns_once_when_process_dies_before_session(self):
+        marker = os.path.join(self.app.home, "died-once")
+        self.use("opencode", FAKE_ACP_DIE_ONCE=marker)
+        code, res = self.req("POST", "/api/agents", {"agent": "opencode", "path": "proj", "prompt": "안녕"})
+        self.assertEqual(code, 200, res)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(len(self.entries("session/new")), 1)
+
+    def test_copilot_allow_all_cannot_switch_refuses(self):
+        self.use("copilot", FAKE_ACP_ALLOW_ALL="on", FAKE_ACP_NO_SET_CONFIG="1")
+        self.refused("copilot")
+
+    def test_qwen_yolo_cannot_switch_refuses(self):
+        self.use("qwen", FAKE_ACP_MODE="yolo", FAKE_ACP_NO_SET_MODE="1")
+        self.refused("qwen")
+
+    def test_gemini_yolo_switched(self):
+        self.use("gemini", FAKE_ACP_MODE="yolo")
+        self.go("gemini", "안녕")
+        self.assertEqual(self.entries("session/set_mode")[0]["params"]["modeId"], "default")
+        self.fin()
+
+    def test_cursor_and_opencode_have_no_mode_switch(self):
+        for agent in ("cursor", "opencode"):
+            with self.subTest(agent=agent):
+                self.use(agent)
+                self.go(agent, "안녕")
+                self.fin()
+                self.assertEqual(self.entries("session/set_mode"), [])
+                self.assertEqual(self.entries("session/set_config_option"), [])
+                self.app.acp.shutdown()
+                self.app.hooks.sessions.clear()
+                self.app.acp.sessions.clear()
+                os.remove(self.log)
+
+
+def ta_mode(name):
+    return "https://agentclientprotocol.com/protocol/session-modes#" + name
+
+
+class SafeConfigUnitTests(unittest.TestCase):
+    def run_cfg(self, agent, res):
+        conn = mock.Mock()
+        mgr = object.__new__(hr.AcpManager)
+        mgr._safe_mode(agent, conn, "sid", res)
+        return [(c.args[0], c.args[1]) for c in conn.request.call_args_list]
+
+    def test_copilot(self):
+        on = {"modes": {"currentModeId": ta_mode("agent")}, "configOptions": [{"id": "allow_all", "currentValue": "on"}]}
+        self.assertEqual(self.run_cfg("copilot", on),
+                         [("session/set_config_option", {"sessionId": "sid", "configId": "allow_all", "value": "off"})])
+        off = dict(on, configOptions=[{"id": "allow_all", "currentValue": "off"}])
+        self.assertEqual(self.run_cfg("copilot", off), [])
+        # 응답에 설정이 없으면 묻는 값으로 맞춘다(모드도 없으면 묻는 모드로)
+        self.assertEqual([m for m, _ in self.run_cfg("copilot", {})],
+                         ["session/set_mode", "session/set_config_option"])
+
+    def test_qwen_load_with_modes_and_opencode_without(self):
+        self.assertEqual(self.run_cfg("qwen", {"modes": {"currentModeId": "default"}}), [])
+        self.assertEqual(self.run_cfg("qwen", {"modes": {"currentModeId": "auto-edit"}}),
+                         [("session/set_mode", {"sessionId": "sid", "modeId": "default"})])
+        self.assertEqual(self.run_cfg("opencode", {"configOptions": [{"id": "mode", "currentValue": "build"}]}), [])
+        self.assertEqual(self.run_cfg("cursor", {"modes": {"currentModeId": "agent"}}), [])
+
+
+class CatalogStartTests(MoreBase):
+    def setUp(self):
+        super().setUp()
+        self.hc.agent_calls = []
+
+        def run_agent(cwd, argv):
+            self.hc.agent_calls.append((cwd, list(argv)))
+            return {"address": "t55"}
+        self.hc.run_agent = run_agent
+
+    def catalog(self):
+        code, body = self.req("GET", "/api/agents/catalog")
+        self.assertEqual(code, 200)
+        return {a["id"]: a for a in body["agents"]}
+
+    def test_no_hc(self):
+        by = self.catalog()
+        for a in ("gemini", "copilot", "cursor", "opencode", "qwen"):
+            self.assertEqual((by[a]["installed"], by[a]["needs_hc"], by[a]["prompt"], by[a]["prompt_required"]),
+                             (True, False, True, True), a)
+        for a in ("amp", "grok"):
+            self.assertEqual((by[a]["installed"], by[a]["needs_hc"]), (False, True), a)
+        self.assertNotIn("opencode-local", by)
+        self.assertTrue(by["claude"]["prompt_required"])
+
+    def test_hc_present(self):
+        self.app.hc.hc_enabled = lambda: True
+        by = self.catalog()
+        for a in ("claude", "codex", "gemini", "cursor", "opencode", "copilot", "qwen", "amp", "grok"):
+            self.assertFalse(by[a]["prompt_required"], a)
+            self.assertFalse(by[a]["needs_hc"], a)
+        self.assertTrue(by["agy"]["prompt_required"])
+        self.assertEqual((by["cursor"]["prompt"], by["amp"]["prompt"]), (True, False))
+        self.app.cfg["acp_agents"] = ["qwen"]
+        self.assertTrue(self.catalog()["qwen"]["prompt_required"])
+
+    def test_local_model_entry(self):
+        self.local_cfg()
+        e = self.catalog()["opencode-local"]
+        self.assertEqual(e, {"id": "opencode-local", "name": "OpenCode · 로컬", "installed": True, "prompt": True,
+                             "needs_hc": False, "prompt_required": True, "limit": None, "fallback": None})
+        os.remove(os.path.join(self.bin, "opencode"))
+        self.app.agent_catalog._cache = None
+        self.assertNotIn("opencode-local", self.catalog())
+        self.app.cfg["local_model"] = {"model": "m"}  # 모델 주소를 정할 길이 없다
+        self.script("opencode", "#!/bin/sh\nexit 0\n")
+        self.app.agent_catalog._cache = None
+        self.assertNotIn("opencode-local", self.catalog())
+        code, res = self.req("POST", "/api/agents", {"agent": "opencode-local", "path": "proj", "prompt": "x"})
+        self.assertEqual((code, res["error"]), (400, "unknown_agent"))
+
+    def test_hc_present_prompt_goes_acp_only_when_hc_cannot_take_it(self):
+        self.app.hc.hc_enabled = lambda: True
+        self.use("cursor")
+        self.go("cursor", "안녕")  # hc는 cursor-agent에 첫 지시를 못 넘긴다: ACP
+        self.fin()
+        self.assertEqual(self.hc.agent_calls, [])
+        code, res = self.req("POST", "/api/agents", {"agent": "cursor", "path": "proj"})
+        self.assertEqual(code, 200)
+        # 지시 없는 hc 시작: 확인 안 된 `--` 인자를 붙이지 않는다
+        self.assertEqual(self.hc.agent_calls[-1][1], ["cursor-agent"])
+        code, res = self.req("POST", "/api/agents", {"agent": "gemini", "path": "proj", "prompt": "해줘"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.hc.agent_calls[-1][1], ["gemini", "--", "해줘"])  # hc가 지시를 받는다: hc 그대로
+        code, res = self.req("POST", "/api/agents", {"agent": "amp", "path": "proj", "prompt": "해줘"})
+        self.assertEqual((code, res["error"]), (400, "prompt_unsupported"))
+
+    def test_local_always_acp_even_with_hc(self):
+        self.app.hc.hc_enabled = lambda: True
+        self.local_cfg()
+        self.use("opencode-local")
+        self.go("opencode-local", "안녕")
+        self.fin()
+        self.assertEqual(self.hc.agent_calls, [])
+        code, res = self.req("POST", "/api/agents", {"agent": "opencode-local", "path": "proj"})
+        self.assertEqual((code, res["error"]), (400, "prompt_required"))
+
+
+class HookOverlapTests(MoreBase):
+    """Qwen 훅·OpenCode 플러그인이 ACP 자식 안에서도 돈다(같은 세션 id → 같은 tid)."""
+
+    def test_qwen_hooks_do_not_break_acp_state(self):
+        self.use("qwen")
+        self.go("qwen", "slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        body = dict(session_id=UUID, cwd=self.work)
+        turn = self.app.hooks.get(self.tid)["turn"]
+        self.assertEqual(self.hook("qwen", load("qwen-user-prompt-submit-0.28.3.json", **body)), (200, None))
+        self.assertEqual(self.hook("qwen", load("qwen-stop-0.28.3.json", **body)), (200, None))
+        self.assertEqual(self.status(self.tid)["state"], "working")  # Stop 훅이 ACP 턴을 끝내지 않는다
+        self.assertEqual(self.hook("qwen", load("qwen-permission-shell-0.28.3.json", **body)), (200, {}))
+        self.assertIsNone(self.app.hooks.current_prompt(self.tid))  # 카드가 두 번 뜨지 않는다
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % self.tid)[0], 200)
+        self.fin()
+        self.assertEqual(self.app.hooks.get(self.tid)["turn"], turn + 1)  # 턴 수는 ACP 턴 하나만큼
+        # 프로세스를 끌 때 오는 SessionEnd: 목록에서 지우지 않는다(다음 글이 session/load로 이어진다)
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        self.assertEqual(self.hook("qwen", load("qwen-session-end-0.28.3.json", **body)), (200, None))
+        self.assertTrue(self.app.hooks.has(self.tid))
+        self.assertIn("send", self.row()["caps"])
+
+    def test_opencode_plugin_on_local_session(self):
+        self.local_cfg()
+        self.use("opencode-local")
+        self.go("opencode-local", "slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        body = load("opencode-permission-bash-plugin.json", session_id=OC_SID, cwd=self.work)
+        self.assertEqual(self.hook("opencode", body), (200, {}))  # 이름이 달라도(opencode) 409가 아니다
+        self.assertEqual(self.hook("opencode", dict(body, hook_event_name="Stop")), (200, None))
+        self.assertEqual(self.app.hooks.get(self.tid)["agent"], "opencode-local")
+        self.assertEqual(self.status(self.tid)["state"], "working")
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % self.tid)[0], 200)
+        self.fin()
+
+
+class RecordTests(MoreBase):
+    def write(self, rel, lines):
+        path = os.path.join(self.home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            for ln in lines:
+                f.write(json.dumps(ln) + "\n")
+        return path
+
+    def test_find_by_session_id(self):
+        cp = self.write(os.path.join(".copilot", "session-state", UUID, "events.jsonl"), [{"type": "session.start"}])
+        self.assertEqual(hr.acp_find_transcript("copilot", UUID, self.home), os.path.realpath(cp))
+        qp = self.write(os.path.join(".qwen", "projects", "-proj", "chats", UUID + ".jsonl"), [{"type": "user"}])
+        self.assertEqual(hr.acp_find_transcript("qwen", UUID, self.home), os.path.realpath(qp))
+        self.write(os.path.join(".gemini", "tmp", "proj", "chats", "session-2026-12-03T00-00-aaaa.jsonl"),
+                   [{"sessionId": "other-session-0001"}])
+        gp = self.write(os.path.join(".gemini", "tmp", "proj", "chats", "session-2026-12-03T00-01-1c87.jsonl"),
+                        [{"sessionId": UUID}])
+        self.assertEqual(hr.acp_find_transcript("gemini", UUID, self.home), os.path.realpath(gp))
+        for agent in ("cursor", "opencode", "opencode-local"):
+            self.assertIsNone(hr.acp_find_transcript(agent, UUID, self.home), agent)
+
+    def test_symlink_and_outside_rejected(self):
+        outside = os.path.join(self.tmp, "events.jsonl")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        d = os.path.join(self.home, ".copilot", "session-state", UUID)
+        os.makedirs(d)
+        os.symlink(outside, os.path.join(d, "events.jsonl"))
+        self.assertIsNone(hr.acp_find_transcript("copilot", UUID, self.home))
+        inner = self.write(os.path.join(".copilot", "session-state", "x", "real.jsonl"), [{}])
+        link = os.path.join(self.home, ".copilot", "session-state", "x", "link.jsonl")
+        os.symlink(inner, link)
+        self.assertIsNone(hr.hook_transcript_path(link, self.home))
+        self.assertEqual(hr.hook_transcript_path(inner, self.home), os.path.realpath(inner))
+
+    def test_copilot_transcript_registered_and_context(self):
+        self.use("copilot")
+        self.write(os.path.join(".copilot", "session-state", UUID, "events.jsonl"), [{"type": "session.start"}])
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertTrue(self.app.hooks.sessions[self.tid]["transcript"].endswith("events.jsonl"))
+        ctx = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["context"]
+        self.assertEqual(ctx, {"used": 1234, "size": 1000000, "agent": "copilot"})
+
+    def test_opencode_db_registered(self):
+        db = os.path.join(self.home, ".local", "share", "opencode", "opencode.db")
+        os.makedirs(os.path.dirname(db))
+        open(db, "wb").close()
+        self.use("opencode")
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}):
+            self.go("opencode", "안녕")
+            self.fin()
+        self.assertEqual(self.app.hooks.sessions[self.tid]["transcript"], os.path.realpath(db))
+        self.assertEqual(self.app._hook_record(self.tid)[1:], (os.path.realpath(db), True))
+
+    def test_local_context_from_config(self):
+        self.local_cfg(context=16384)
+        self.use("opencode-local", FAKE_ACP_SIZE="32768")
+        self.go("opencode-local", "안녕")
+        self.fin()
+        ctx = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["context"]
+        self.assertEqual(ctx, {"used": 1234, "size": 16384, "agent": "opencode-local"})
+
+    def test_qwen_context_uses_local_config(self):
+        self.local_cfg(context=32768)
+        self.use("qwen")
+        self.go("qwen", "안녕")
+        self.fin()
+        ctx = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]["context"]
+        self.assertEqual(ctx, {"used": 1234, "size": 32768, "agent": "qwen"})
+
+
+class OwnLogTests(MoreBase):
+    """기록 파일이 없는 ACP 세션(Cursor): Sheltie가 받은 session/update를 acp_logs/<tid>.jsonl에 적어 대화 보기에 쓴다."""
+
+    def texts(self):
+        out = self.req("GET", "/api/terminals/%s/transcript" % self.tid)[1]
+        return [(t["role"], p["text"]) for t in out["turns"] for p in t["parts"] if p["kind"] == "text"]
+
+    def test_cursor_turns_visible_and_load_replay_not_logged(self):
+        self.use("cursor")
+        self.go("cursor", "안녕")
+        self.fin()
+        self.assertEqual(self.texts(), [("user", "안녕"), ("assistant", "ok")])
+        path = self.app.acp.own_log_path(self.tid)
+        self.assertEqual(path, os.path.join(self.tmp, "acp_logs", self.tid + ".jsonl"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o700)
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        self.assertEqual(self.say("둘")[0], 200)
+        wait_for(lambda: len(self.entries("session/prompt")) == 2)
+        self.fin()
+        self.assertTrue(self.entries("session/load"))
+        self.assertEqual(self.texts(), [("user", "안녕"), ("assistant", "ok"), ("user", "둘"), ("assistant", "ok")])
+        with open(path, encoding="utf-8") as f:
+            self.assertNotIn("replayed", f.read())
+        # 목록에서 빠져 reap이 항목을 지우면 기록 파일도 지운다
+        self.app.acp.sessions[self.tid]["conn"].close()
+        wait_for(lambda: not self.app.acp.manages(self.tid))
+        self.app.hooks.sessions.pop(self.tid)
+        self.app.acp.reap()
+        self.assertNotIn(self.tid, self.app.acp.sessions)
+        self.assertFalse(os.path.exists(path))
+
+    def test_size_cap(self):
+        self.use("cursor")
+        with mock.patch.object(hr, "ACP_LOG_MAX", 300):
+            self.go("cursor", "x" * 100)
+            self.fin()
+            self.assertEqual(self.say("y" * 400)[0], 200)
+            wait_for(lambda: len(self.entries("session/prompt")) == 2)
+            self.fin()
+        with open(self.app.acp.own_log_path(self.tid), encoding="utf-8") as f:
+            data = f.read()
+        self.assertLessEqual(len(data.encode("utf-8")), 300)
+        self.assertNotIn("y" * 400, data)
+
+    def test_native_record_agents_do_not_write_own_log(self):
+        self.use("copilot")
+        self.go("copilot", "안녕")
+        self.fin()
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "acp_logs")))
+
+
+class PersistTests(MoreBase):
+    def test_restart_keeps_new_agents(self):
+        self.local_cfg()
+        for agent in ("copilot", "opencode-local"):
+            with self.subTest(agent=agent):
+                self.use(agent)
+                self.go(agent, "안녕")
+                self.fin()
+        self.app.acp.shutdown()
+        app2, _hc, _p = hb.base.make_app(self.tmp, home=self.home)
+        app2.agent_catalog = hr.AgentCatalog(self.home, path_env=self.bin, extra_dirs=())
+        app2.hc.hc_enabled = lambda: False
+        app2.cfg["local_model"] = self.app.cfg["local_model"]
+        app2.acp.keychain_run = self.app.acp.keychain_run
+        self.addCleanup(app2.acp.shutdown)
+        rows = {t["id"]: t for t in app2.api_terminals()["terminals"]}
+        for agent in ("copilot", "opencode-local"):
+            tid = hr.hook_session_tid(sid_of(agent))
+            self.assertIn("send", rows[tid]["caps"], agent)
+            self.assertEqual(app2.acp.sessions[tid]["agent"], agent)
+        self.assertEqual(rows[hr.hook_session_tid(OC_SID)]["agent_kind"], "opencode")
+        self.assertEqual(app2.api_send(self.tid, {"text": "이어서"}), {"ok": True, "queued": False})
+        wait_for(lambda: self.entries("session/load"))
+        self.assertEqual(self.entries("session/load")[-1]["params"]["sessionId"], OC_SID)
+        wait_for(lambda: app2.hooks.get(self.tid)["status"]["state"] == "done")
+
+
+class FakeBroker:
+    """가짜 GPU 중개기: /acquire는 acquire 목록을 차례로(마지막은 반복), /renew·/release는 200."""
+
+    def __init__(self, acquire):
+        self.acquire = list(acquire)
+        self.calls = []
+        broker = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                broker.calls.append((self.path, body, self.headers.get("Authorization")))
+                if self.path == "/acquire":
+                    code, out = broker.acquire.pop(0) if len(broker.acquire) > 1 else broker.acquire[0]
+                else:
+                    code, out = 200, {"ok": True}
+                raw = json.dumps(out).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def paths(self, p):
+        return [c for c in self.calls if c[0] == p]
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def granted(lid, url):
+    return 200, {"lease_id": lid, "url": url, "gpu": "5060ti"}
+
+
+class LeaseTests(MoreBase):
+    def setUp(self):
+        super().setUp()
+        acp = self.app.acp
+        acp.lease_wait, acp.lease_pause, acp.lease_renew = 1, 0.05, 0.1
+
+    def broker(self, acquire):
+        b = FakeBroker(acquire)
+        self.addCleanup(b.close)
+        self.local_cfg(base_url=None, lease={"url": b.url, "mode": "llm"})
+        self.use("opencode-local")
+        return b
+
+    def urls(self):
+        return [json.loads(r["env"]["OPENCODE_CONFIG_CONTENT"])["provider"]["sheltie-local"]["options"]["baseURL"]
+                for r in self.entries(event="start")]
+
+    def test_queue_then_grant_restart_renew_release(self):
+        b = self.broker([(202, {"queued": True}), granted("L1", "http://10.0.0.5:8080")])
+        self.go("opencode-local", "slow")
+        wait_for(lambda: self.entries("session/prompt"))
+        # 처음 띄운 프로세스(session/new)는 중개기 주소로 임시: 받은 임대 url과 달라 다시 띄우고 session/load
+        self.assertEqual(self.urls(), [b.url + "/v1", "http://10.0.0.5:8080/v1"])
+        self.assertEqual(self.entries("session/load")[0]["params"]["sessionId"], OC_SID)
+        acq = b.paths("/acquire")
+        self.assertEqual(len(acq), 2)
+        self.assertEqual(acq[0][2], "Bearer " + SECRET)
+        self.assertEqual((acq[0][1]["mode"], acq[0][1]["holder"], acq[0][1]["gpu"]), ("llm", "sheltie " + self.tid,
+                                                                                      "5080"))
+        self.assertEqual(set(acq[0][1]["owner"]), {"host", "cwd", "pid"})
+        wait_for(lambda: b.paths("/renew"))
+        self.assertEqual(b.paths("/renew")[0][1], {"lease_id": "L1"})
+        self.assertEqual(b.paths("/release"), [])
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % self.tid)[0], 200)
+        self.fin()
+        self.assertEqual([c[1] for c in b.paths("/release")], [{"lease_id": "L1"}])
+        n = len(b.paths("/renew"))
+        time.sleep(0.3)
+        self.assertEqual(len(b.paths("/renew")), n)  # 반납 뒤 연장하지 않는다
+        # 같은 url이면 프로세스를 다시 쓴다, 바뀌면 다시 띄워 session/load
+        b.acquire = [granted("L2", "http://10.0.0.5:8080")]
+        self.assertEqual(self.say("둘")[0], 200)
+        self.fin()
+        self.assertEqual(len(self.entries(event="start")), 2)
+        b.acquire = [granted("L3", "http://10.0.0.6:8080")]
+        self.assertEqual(self.say("셋")[0], 200)
+        self.fin()
+        self.assertEqual(self.urls()[-1], "http://10.0.0.6:8080/v1")
+        self.assertEqual(len(self.entries("session/load")), 2)
+        self.assertEqual([c[1]["lease_id"] for c in b.paths("/release")], ["L1", "L2", "L3"])
+        self.assertNotIn(SECRET, "\n".join(self.logged))  # 키는 서버 로그에 없다(자식 환경에만)
+
+    def test_unauthorized_shows_error(self):
+        b = self.broker([(401, {"error": "unauthorized"})])
+        self.go("opencode-local", "안녕")
+        self.fin()
+        self.assertEqual(self.status(self.tid).get("msg"), "error: lease: unauthorized (401)")
+        self.assertEqual(self.entries("session/prompt"), [])
+        self.assertEqual(b.paths("/release"), [])
+
+    def test_turn_error_still_releases(self):
+        b = self.broker([granted("L1", "http://10.0.0.5:8080")])
+        self.go("opencode-local", "fail")
+        self.fin()
+        self.assertEqual(self.status(self.tid).get("msg"), "error: You've hit your usage limit.")
+        self.assertEqual([c[1] for c in b.paths("/release")], [{"lease_id": "L1"}])
+
+    def test_cancel_while_queued(self):
+        b = self.broker([(202, {"queued": True})])
+        self.go("opencode-local", "안녕")
+        wait_for(lambda: b.paths("/acquire"))
+        self.assertEqual(self.req("POST", "/api/terminals/%s/cancel" % self.tid)[0], 200)
+        self.fin()
+        self.assertEqual(self.entries("session/prompt"), [])
+        self.assertEqual(b.paths("/release"), [])
+        self.assertEqual([p for p in self.pusher.payloads if p.get("state") == "done"], [])
+
+    def test_wait_limit(self):
+        self.app.acp.lease_max = 0.3
+        self.broker([(202, {"queued": True})])
+        self.go("opencode-local", "안녕")
+        self.fin()
+        self.assertEqual(self.status(self.tid).get("msg"), "error: lease: timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()

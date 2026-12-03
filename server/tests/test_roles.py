@@ -126,8 +126,8 @@ class CatalogTests(AppBase):
         self.assertEqual(self.by()["claude"]["fallback"], "agy")
 
     def test_fallback_skips_agent_without_first_prompt(self):
-        hr.write_private(self.roles_path(), {"plan": "cursor", "build": None})  # cursor: 첫 지시 못 받음
-        touch_exe(self.bin, "cursor-agent")
+        hr.write_private(self.roles_path(), {"plan": "amp", "build": None})  # amp: 첫 지시 못 받음(ACP도 없음)
+        touch_exe(self.bin, "amp")
         self.app.agent_catalog = hr.AgentCatalog(self.home, path_env=self.bin, extra_dirs=())
         self.subs = subs(claude=[win(100)])
         self.assertEqual(self.by()["claude"]["fallback"], "codex")

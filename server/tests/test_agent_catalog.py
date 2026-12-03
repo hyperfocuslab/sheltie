@@ -190,27 +190,28 @@ class HttpTests(unittest.TestCase):
         """hc가 없으면 ACP로 못 여는 에이전트는 installed false + needs_hc true(실행 파일이 있을 때만)."""
         touch_exe(self.bin, "gemini")
         touch_exe(self.bin, "agy")
+        touch_exe(self.bin, "grok")
         self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
         self.app.hc.hc_enabled = lambda: False
         code, body = self.req("GET", "/api/agents/catalog")
         self.assertEqual(code, 200)
         by = {a["id"]: a for a in body["agents"]}
-        for acp in ("claude", "codex", "agy"):  # ACP로 연다
+        for acp in ("claude", "codex", "agy", "gemini"):  # ACP로 연다
             self.assertTrue(by[acp]["installed"], acp)
             self.assertFalse(by[acp]["needs_hc"], acp)
-        self.assertEqual((by["gemini"]["installed"], by["gemini"]["needs_hc"]), (False, True))
+        self.assertEqual((by["grok"]["installed"], by["grok"]["needs_hc"]), (False, True))
         self.assertEqual((by["opencode"]["installed"], by["opencode"]["needs_hc"]), (False, False))  # 실행 파일도 없다
 
     def test_catalog_fallback_skips_agent_that_needs_hc(self):
-        touch_exe(self.bin, "gemini")
+        touch_exe(self.bin, "grok")
         self.app.agent_catalog = hr.AgentCatalog(self.app.home, path_env=self.bin, extra_dirs=())
         self.app.hc.hc_enabled = lambda: False
-        self.app.roles.set("plan", "gemini")
+        self.app.roles.set("plan", "grok")
         with mock.patch.object(hr, "agent_limit",
                                lambda aid, subs: {"exhausted": True, "resets_at": None} if aid == "claude" else None):
             code, body = self.req("GET", "/api/agents/catalog")
         by = {a["id"]: a for a in body["agents"]}
-        self.assertEqual(by["claude"]["fallback"], "codex")  # hc 없이 못 여는 gemini는 대체 후보가 아니다
+        self.assertEqual(by["claude"]["fallback"], "codex")  # hc 없이 못 여는 grok은 대체 후보가 아니다
 
     def test_old_request_still_claude(self):
         code, body = self.req("POST", "/api/agents", {"path": "proj", "prompt": "안녕"})

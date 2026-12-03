@@ -5,7 +5,12 @@ FAKE_ACP_GRANDCHILD(시작 때 SIGTERM을 무시하는 손자 프로세스를 �
 자기 프로세스 그룹).
 prompt 글로 동작을 고른다: "ask <Write|Bash> [always]"는 Claude 모양 권한 요청, "ask-codex"는 Codex 파일 변경 권한
 요청(답을 기다린다), "late"는 권한을 묻고 답을 기다리지 않고 턴을 끝낸다, "slow"는 취소될 때까지 끈다, "fail"은 오류 응답,
-"die"는 손자를 남긴 채 바로 끝난다, 그 밖은 usage_update와 답 한 줄을 쓰고 end_turn."""
+"die"는 손자를 남긴 채 바로 끝난다, 그 밖은 usage_update와 답 한 줄을 쓰고 end_turn.
+FAKE_ACP_STYLE(copilot·opencode·qwen·gemini·cursor)이면 CLI 자체 ACP(2026-12-03 실측 jsonl) 모양: session/new의
+modes·configOptions, "perm"은 그 에이전트의 권한 요청 선택지(optionId)로 묻는다. opencode는 fs/write_text_file 요청,
+qwen은 craft/drainMidTurnQueue 요청과 qwen/notify 알림을 먼저 보낸다(우리 답은 event "reply"로 남김).
+FAKE_ACP_ALLOW_ALL(copilot allow_all 현재 값), FAKE_ACP_NO_SET_CONFIG(set_config_option 거절), FAKE_ACP_SIZE(usage size),
+FAKE_ACP_DIE_ONCE(파일 경로: 처음 한 번은 initialize 전에 끝남)."""
 import json
 import os
 import signal
@@ -16,7 +21,29 @@ import threading
 LOG = os.environ.get("FAKE_ACP_LOG")
 SID = os.environ.get("FAKE_ACP_SID", "dbc10b8b-8d2b-4d49-9cb7-28819538b821")
 ENV_KEYS = ("CLAUDE_CODE_EXECUTABLE", "CODEX_PATH", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
-            "CODEX_API_KEY")
+            "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_APPLICATION_CREDENTIALS", "CURSOR_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "DASHSCOPE_API_KEY",
+            "OPENROUTER_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "OPENCODE_CONFIG_CONTENT", "GITHUB_TOKEN")
+STYLE = os.environ.get("FAKE_ACP_STYLE")
+COPILOT_MODE = "https://agentclientprotocol.com/protocol/session-modes#"
+STYLE_MODE = {"copilot": COPILOT_MODE + "agent", "qwen": "auto", "gemini": "default", "cursor": "agent"}
+STYLE_OPTS = {
+    "copilot": [{"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+                {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"}],
+    "opencode": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+                 {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
+                 {"optionId": "reject", "kind": "reject_once", "name": "Reject"}],
+    "qwen": [{"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+             {"optionId": "proceed_once_and_switch_to_default",
+              "name": "Switch to Default Mode and allow once (recommended)", "kind": "allow_once"},
+             {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}],
+}
+STYLE_OPTS["gemini"] = STYLE_OPTS["cursor"] = [
+    {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+    {"optionId": "proceed_always", "name": "Allow always", "kind": "allow_always"},
+    {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}]
+nreq = [0]
 out_lock = threading.Lock()
 cancel = threading.Event()
 waiters = {}
@@ -36,8 +63,25 @@ def send(obj):
 
 
 def modes():
-    m = os.environ.get("FAKE_ACP_MODE")
-    return {"modes": {"currentModeId": m, "availableModes": [{"id": m}]}} if m else {}
+    m = os.environ.get("FAKE_ACP_MODE") or STYLE_MODE.get(STYLE)
+    out = {"modes": {"currentModeId": m, "availableModes": [{"id": m}]}} if m else {}
+    if STYLE == "copilot":
+        out["configOptions"] = [{"type": "select", "id": "mode", "category": "mode", "currentValue": m},
+                                {"type": "select", "id": "allow_all", "name": "Allow all",
+                                 "currentValue": os.environ.get("FAKE_ACP_ALLOW_ALL", "off"),
+                                 "options": [{"value": "off"}, {"value": "auto"}, {"value": "on"}]}]
+    elif STYLE == "opencode":
+        out["configOptions"] = [{"id": "mode", "category": "mode", "type": "select", "currentValue": "build"}]
+    return out
+
+
+def side_request(method, params):
+    """에이전트가 우리에게 보내는 다른 요청(우리 답은 event reply로 남긴다)."""
+    nreq[0] += 1
+    rid = "side-%d" % nreq[0]
+    waiters[rid] = {"ev": threading.Event(), "side": method}
+    send({"id": rid, "method": method, "params": params})
+    waiters[rid]["ev"].wait(5)
 
 
 def ask(tc, opts):
@@ -62,7 +106,21 @@ def claude_opts(always):
 def turn(rid, params):
     text = params["prompt"][0]["text"]
     stop = "end_turn"
-    if text.startswith("ask"):
+    if text == "perm" and STYLE:
+        if STYLE == "qwen":
+            send({"method": "qwen/notify/session/last-user-prompt", "params": {"v": 1, "sessionId": SID}})
+            side_request("craft/drainMidTurnQueue", {"sessionId": SID, "todoStopGuardWatchQueuedPrompt": True})
+        tc = {"toolCallId": "call_W2ff9i2VukcUPZtRtQsJfdat", "title": "printf 'ok' > hello.txt", "kind": "execute",
+              "status": "pending", "locations": [], "rawInput": {"command": "printf 'ok' > hello.txt"}}
+        prid, ev = ask(tc, STYLE_OPTS[STYLE])
+        ev.wait(20)
+        outcome = waiters[prid].get("outcome")
+        log({"event": "outcome", "outcome": outcome})
+        if outcome and outcome.get("outcome") == "cancelled":
+            stop = "cancelled"
+        elif outcome and STYLE == "opencode":
+            side_request("fs/write_text_file", {"sessionId": SID, "path": "/w/hello.txt", "content": "ok"})
+    elif text.startswith("ask"):
         parts = text.split()
         if parts[0] == "ask-codex":
             tc = {"toolCallId": "call_1", "title": "Edit files", "kind": "edit", "status": "pending",
@@ -103,7 +161,7 @@ def turn(rid, params):
         return
     else:
         send({"method": "session/update", "params": {"sessionId": SID, "update": {
-            "sessionUpdate": "usage_update", "used": 1234, "size": 1000000,
+            "sessionUpdate": "usage_update", "used": 1234, "size": int(os.environ.get("FAKE_ACP_SIZE", "1000000")),
             "_meta": {"_claude/model": "claude-fake-1"}}}})
         send({"method": "session/update", "params": {"sessionId": SID, "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}})
@@ -128,11 +186,23 @@ def main():
         log({"event": "in", "method": m.get("method"), "params": m.get("params"), "id": m.get("id")})
         meth = m.get("method")
         if meth == "initialize":
+            once = os.environ.get("FAKE_ACP_DIE_ONCE")  # 이 파일이 없으면 만들고 응답 없이 끝난다(시작 중 끊김 흉내)
+            if once and not os.path.exists(once):
+                open(once, "w").close()
+                os._exit(1)
             send({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
         elif meth == "session/new":
             send({"id": m["id"], "result": dict({"sessionId": SID}, **modes())})
         elif meth in ("session/load", "session/resume"):
+            if STYLE and meth == "session/load":  # 지난 대화를 다시 보낸다(응답 전에)
+                send({"method": "session/update", "params": {"sessionId": SID, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "replayed"}}}})
             send({"id": m["id"], "result": modes()})
+        elif meth == "session/set_config_option":
+            if os.environ.get("FAKE_ACP_NO_SET_CONFIG"):
+                send({"id": m["id"], "error": {"code": -32602, "message": "Invalid params"}})
+            else:
+                send({"id": m["id"], "result": {"configOptions": []}})
         elif meth == "session/set_mode":
             if os.environ.get("FAKE_ACP_NO_SET_MODE"):
                 send({"id": m["id"], "error": {"code": -32602, "message": "Invalid params"}})
@@ -143,8 +213,11 @@ def main():
         elif meth == "session/cancel":
             cancel.set()
         elif meth is None and m.get("id") in waiters:
-            waiters[m["id"]]["outcome"] = (m.get("result") or {}).get("outcome")
-            waiters[m["id"]]["ev"].set()
+            w = waiters[m["id"]]
+            if w.get("side"):
+                log({"event": "reply", "method": w["side"], "error": m.get("error"), "result": m.get("result")})
+            w["outcome"] = (m.get("result") or {}).get("outcome")
+            w["ev"].set()
 
 
 main()

@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.34"
+SERVER_VERSION = "1.0.35"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -7461,7 +7461,10 @@ def claude_headless_parent(ppid=None, runner=None):
 
 FOREIGN_HOOK_KEYS = ("workspaceRoot", "hookEventName", "cursor_version")
 # app 값은 hc status가 그 에이전트에 쓰는 이름(Qwen "qwen-code")이나 에이전트 이름 그대로
-HOOK_APPS = {"claude": "claude-code", "codex": "codex", "qwen": "qwen-code", "opencode": "opencode", "agy": "agy"}
+HOOK_APPS = {"claude": "claude-code", "codex": "codex", "qwen": "qwen-code", "opencode": "opencode", "agy": "agy",
+             # ACP로만 등록되는 에이전트(훅 없음): hc status.app 값(Cursor는 "cursor-agent")에 맞춘다
+             "gemini": "gemini", "copilot": "copilot", "cursor": "cursor-agent", "opencode-local": "opencode"}
+HOOK_OPENCODE_AGENTS = ("opencode", "opencode-local")  # 기록이 opencode.db(SQLite)인 세션
 # 우리가 등록하는 이벤트. 그 밖의 이름은 세션을 만들지 않고 넘긴다(다른 에이전트가 빌려 부르는 이벤트 등)
 HOOK_EVENTS = ("SessionStart", "SessionEnd", "UserPromptSubmit", "Stop", "PermissionRequest", "PreToolUse",
                "PostToolUse", "PostToolUseFailure")
@@ -7742,7 +7745,8 @@ def agy_transcript_path(cid, home):
 
 
 def hook_transcript_path(path, home):
-    """훅이 준 transcript_path가 ~/.claude/projects, Codex sessions, Qwen projects, Antigravity brain 아래 .jsonl이면 실제 경로, 아니면 None."""
+    """훅이 준 transcript_path가 ~/.claude/projects, Codex sessions, Qwen projects, Antigravity brain(그리고 ACP 세션의
+    Copilot session-state·Gemini tmp) 아래 .jsonl이면 실제 경로, 아니면 None."""
     if not isinstance(path, str) or not path.endswith(".jsonl") or "\x00" in path or len(path) > 4096:
         return None
     try:
@@ -7751,6 +7755,13 @@ def hook_transcript_path(path, home):
                      os.path.join(qwen_dir(home), "projects"),
                      os.path.join(home, ".gemini", "antigravity", "brain"),
                      os.path.join(home, ".gemini", "antigravity-cli", "brain")):
+            rb = os.path.realpath(base)
+            if real.startswith(rb.rstrip(os.sep) + os.sep):
+                return real
+        # ACP로 연 Copilot·Gemini CLI 기록(서버가 세션 id로 찾는다): 파일 자체가 심볼릭 링크면 받지 않는다
+        if os.path.islink(path):
+            return None
+        for base in (os.path.join(copilot_dir(home), "session-state"), os.path.join(gemini_dir(home), "tmp")):
             rb = os.path.realpath(base)
             if real.startswith(rb.rstrip(os.sep) + os.sep):
                 return real
@@ -8467,7 +8478,7 @@ class AgyTitles:
 def _hook_initial_status_ms(agent, tp, body, now):
     """새로 등록된 훅 세션의 초기 status_ms: 서버 재시작·재연결 때 이미 본 세션이 안 본 점(파란 점)으로 바뀌지 않게
     대화 기록 mtime 또는 wait 시작 시각을 우선 쓰고, 없을 때만 now를 쓴다."""
-    if agent != "opencode" and tp:
+    if agent not in HOOK_OPENCODE_AGENTS and tp:
         try:
             ms = int(os.stat(tp).st_mtime * 1000)
             if ms > 0:
@@ -8594,7 +8605,7 @@ class HookBackend:
         """세션 등록·갱신. 끝난(시간 초과) 붙잡기는 PC에서 풀렸을 것이라 지운다. 반환: 새로 만들었는지."""
         now = self.wall()
         cwd = body.get("cwd") if isinstance(body.get("cwd"), str) else None
-        if agent == "opencode":  # 기록은 SQLite 하나(플러그인이 opencode_db로 알려 준다)
+        if agent in HOOK_OPENCODE_AGENTS:  # 기록은 SQLite 하나(플러그인·ACP가 opencode_db로 알려 준다)
             tp = hook_opencode_db(body.get("opencode_db"), home)
         else:
             tp = hook_transcript_path(body.get("transcript_path"), home)
@@ -9131,7 +9142,8 @@ class HookBackend:
                 "title": None, "turn": e["turn"]}
 
 
-# ---------------------------------------------------------------- ACP (Agent Client Protocol): agy · Claude Code · Codex
+# ---------------------------------------------------------------- ACP (Agent Client Protocol): agy · Claude Code · Codex ·
+# Gemini CLI · Copilot · Cursor · OpenCode · Qwen Code · opencode-local(로컬 모델)
 #
 # 폰에서 시작하거나 이어 말하는 agy 세션, 그리고 hc 없이(또는 설정 acp_agents로) 여는 Claude Code·Codex 세션은
 # ACP(stdio JSON-RPC 2.0, 한 줄에 메시지 하나)로 돌린다. 세션마다 자식 프로세스 하나(자기 프로세스 그룹):
@@ -9147,6 +9159,17 @@ class HookBackend:
 #            |   claude-agent-acp 0.114.0, Apache-2.0)   |                        |   ANTHROPIC_AUTH_TOKEN              |
 #   codex    | codex-acp(@agentclientprotocol/codex-acp  | CODEX_PATH             | OPENAI_API_KEY, CODEX_API_KEY       | agent-full-access → agent
 #            |   2.13.0, Apache-2.0)                     |                        |                                     |
+#   gemini   | gemini --acp(0.71.1)                      | -                      | GEMINI_API_KEY, GOOGLE_API_KEY, …   | yolo·autoEdit → default
+#   copilot  | copilot --acp(1.0.114)                    | -                      | -(GitHub 로그인)                    | …#autopilot → …#agent,
+#            |                                           |                        |                                     |   설정 allow_all on·auto → off
+#   cursor   | cursor-agent acp(2026.11.19)              | -                      | CURSOR_API_KEY                      | -(우회 모드 없음)
+#   opencode | opencode acp(1.19.6)                      | -                      | OPENAI_API_KEY 등 제공자 키         | -(OPENCODE_CONFIG_CONTENT로
+#            |                                           |                        |                                     |   edit·bash·webfetch ask)
+#   qwen     | qwen --acp(0.28.3)                        | -                      | OPENAI_*, DASHSCOPE_API_KEY, …      | yolo·auto·auto-edit → default
+#   opencode-local | opencode acp + 로컬 OpenAI 호환 제공자(설정 local_model, 선택적으로 GPU 중개기 임대) | 위 opencode와 같음
+# 아래 다섯과 opencode-local은 CLI 자체가 ACP를 말한다(args, 어댑터·npm 없음). 실측 2026-12-03: gemini는 개인 구글
+# 로그인이 session/new에서 막힘(-32000), qwen은 로그인 없이 OpenAI 호환 키가 있어야 열림, qwen 기본 모드 auto는 파일
+# 쓰기를 묻지 않음, OpenCode는 권한 설정이 없으면 묻지 않고 씀, cursor 세션은 다음 프로세스의 session/load에서 not found.
 # 어댑터 찾기: PATH와 에이전트 추가 폴더 → ~/.local/share/sheltie/acp/node_modules/.bin → 없으면 npm install을
 # 백그라운드로 한 번 돌린다(그동안 시작 요청은 400 installing). 권한 우회 플래그는 쓰지 않는다: 사용자 설정이 우회 모드로
 # 세션을 열면(실측: settings.json defaultMode bypassPermissions) session/set_mode로 묻는 모드로 바꾸고, 못 바꾸면 세션을 연다.
@@ -9158,9 +9181,22 @@ AGY_ACP_INIT_SEC = 30        # initialize·session/new·session/load 응답을 �
 AGY_ACP_IDLE_SEC = 1800      # 턴이 끝나고 이 시간 안 쓰면 프로세스를 끈다(다음 글은 session/load로 다시 연다)
 AGY_ACP_PERM_SEC = 1800      # 폰이 권한 요청에 이 시간 동안 답이 없으면 거절로 돌려준다(헤드리스라 터미널 대화상자가 없다)
 ACP_METHOD_NOT_FOUND = -32601
+ACP_RESPAWN_PAUSE = 1.0     # session/new 전에 끊긴 프로세스를 다시 띄우기 전 쉬는 시간(초)
 ACP_KILL_GRACE = 3.0         # 그룹에 SIGTERM을 보내고 SIGKILL까지 기다리는 시간(초)
 ACP_INSTALL_SEC = 600        # 어댑터 npm install 상한(초)
 ACP_DIR = os.path.join(".local", "share", "sheltie", "acp")  # 홈 기준 어댑터 설치 폴더(npm --prefix)
+OPENCODE_DROP_ENV = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY",
+                     "OPENROUTER_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY",
+                     "AZURE_OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK")
+# OpenCode는 권한 설정이 없으면 묻지 않고 파일을 쓴다(실측 1.19.6): ACP 자식은 늘 묻게 한다
+OPENCODE_ASK_PERMISSION = {"edit": "ask", "bash": "ask", "webfetch": "ask"}
+LOCAL_PROVIDER = "sheltie-local"   # opencode-local의 OpenCode 제공자 id
+LOCAL_OUTPUT_TOKENS = 8192
+LOCAL_CONTEXT_DEFAULT = 32768
+LEASE_WAIT_SEC = 10                # /acquire 한 번이 줄에서 기다리는 상한(중개기 쪽). 멈춤은 이 시간 안에 반영된다
+LEASE_MAX_SEC = 1800               # 202(대기)를 다시 묻는 전체 상한(중개기는 llm을 최대 900초 기다리게 한 뒤 다른 카드로 돌린다)
+LEASE_RENEW_SEC = 30
+LEASE_GPU = "5080"                 # llm 임대는 중개기가 맞는 카드로 돌린다(hfl_gpu.lease_gpu 규약)
 ACP_AGENTS = {
     "agy": {"titles": AGY_HOOK_TITLES, "adapter": None, "exe_env": None, "drop_env": (), "safe_modes": {},
             "fail": "agy_failed"},
@@ -9172,9 +9208,40 @@ ACP_AGENTS = {
               "adapter": ("@agentclientprotocol/codex-acp", "2.13.0", "codex-acp"),
               "exe_env": "CODEX_PATH", "drop_env": ("OPENAI_API_KEY", "CODEX_API_KEY"),
               "safe_modes": {"agent-full-access": "agent"}, "fail": "acp_failed"},
+    "gemini": {"titles": {}, "adapter": None, "exe_env": None, "args": ("--acp",),
+               "drop_env": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
+                            "GOOGLE_APPLICATION_CREDENTIALS"),
+               "safe_modes": {"yolo": "default", "autoEdit": "default", "auto_edit": "default"}, "own_log": True,
+               "fail": "acp_failed"},
+    "copilot": {"titles": {}, "adapter": None, "exe_env": None, "args": ("--acp",), "drop_env": (),
+                "safe_modes": {"https://agentclientprotocol.com/protocol/session-modes#autopilot":
+                               "https://agentclientprotocol.com/protocol/session-modes#agent"},
+                "safe_config": {"allow_all": ("off", ("on", "auto"))}, "fail": "acp_failed"},
+    "cursor": {"titles": {}, "adapter": None, "exe_env": None, "args": ("acp",), "drop_env": ("CURSOR_API_KEY",),
+               "safe_modes": {}, "own_log": True, "fail": "acp_failed"},
+    "opencode": {"titles": {}, "adapter": None, "exe_env": None, "args": ("acp",), "drop_env": OPENCODE_DROP_ENV,
+                 "safe_modes": {}, "extra_env": {"OPENCODE_CONFIG_CONTENT": json.dumps(
+                     {"permission": OPENCODE_ASK_PERMISSION})}, "fail": "acp_failed"},
+    "qwen": {"titles": {}, "adapter": None, "exe_env": None, "args": ("--acp",),
+             "drop_env": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "DASHSCOPE_API_KEY",
+                          "ANTHROPIC_API_KEY", "GEMINI_API_KEY"),
+             "safe_modes": {"yolo": "default", "auto": "default", "auto-edit": "default"}, "fail": "acp_failed"},
+    # 로컬 모델(설정 local_model)에 붙인 OpenCode. 환경(OPENCODE_CONFIG_CONTENT)은 AcpManager.local_launch가 만든다
+    "opencode-local": {"titles": {}, "adapter": None, "exe_env": None, "exe": "opencode", "args": ("acp",),
+                       "drop_env": OPENCODE_DROP_ENV, "safe_modes": {}, "fail": "acp_failed"},
 }
-ACP_HC_AGENTS = ("claude", "codex")  # hc 경로도 있는 에이전트(설정 acp_agents나 hc가 없을 때 ACP)
+# safe_config: {configId: (묻는 값, 우회 값들)}. session/new·load 응답 configOptions의 그 설정이 우회 값이거나 없으면
+# session/set_config_option으로 묻는 값으로 바꾼다(못 바꾸면 세션을 안 쓴다). Copilot allow_all은 1.0.114 load 응답에
+# off·auto·on 세 값이 있다: auto도 묻지 않고 허용하는 쪽으로 보고 끈다.
+# hc 경로도 있는 에이전트(설정 acp_agents나 hc가 없을 때, 또는 hc가 첫 지시를 못 받는데 지시가 있을 때 ACP)
+ACP_HC_AGENTS = ("claude", "codex", "gemini", "copilot", "cursor", "opencode", "qwen")
+ACP_LOCAL_AGENT = "opencode-local"  # 늘 ACP(hc 경로 없음). 설정 local_model에 model이 있을 때만 목록에 나온다
 ACP_STATE_FILE = "acp_sessions.json"  # 설정 폴더: ACP로 연 세션 목록(서버를 다시 띄워도 목록·이어 말하기 유지)
+# own_log 에이전트(Cursor ACP는 meta.json뿐, Gemini는 기록을 못 찾을 수 있다): 대화 보기용 자체 기록. 설정 폴더
+# acp_logs/<tid>.jsonl에 받은 session/update 알림을 그대로, 보낸 글은 user_message_chunk 알림 모양으로 한 줄씩 붙인다
+# (parse_transcript의 Grok 형식이 읽는다). session/load가 다시 보내는 지난 대화는 적지 않는다.
+ACP_LOG_DIR = "acp_logs"
+ACP_LOG_MAX = 8 * 1024 * 1024  # 자체 기록 크기 상한(넘으면 더 쓰지 않는다)
 
 
 class AcpError(Exception):
@@ -9291,6 +9358,8 @@ class AcpConn:
         self.tid = None
         self.sid = None
         self.usage = None  # 마지막 usage_update {used, size}
+        self.log_path = None  # 자체 기록(own_log) 파일. None이면 적지 않는다(session/load 재생 중에도 None)
+        self._llock = threading.Lock()
         self.mode = None   # 지금 권한 모드 id(session/new의 currentModeId·set_mode·current_mode_update)
         self.closed = threading.Event()
         self._wlock = threading.Lock()
@@ -9363,6 +9432,7 @@ class AcpConn:
                 if isinstance(msg.get("method"), str):
                     if msg["method"] == "session/update" and "id" not in msg:
                         self._on_update(msg.get("params"))
+                        self.log_append(msg)
                     if "id" in msg:
                         threading.Thread(target=self._answer, args=(msg,), name="acp-req", daemon=True).start()
                     continue
@@ -9386,6 +9456,28 @@ class AcpConn:
         except Exception:  # noqa: BLE001
             return
         self.close()
+
+    def log_append(self, msg):
+        """자체 기록에 알림 한 줄(log_path가 있을 때만, ACP_LOG_MAX까지). 실패는 무시한다(대화는 계속된다)."""
+        path = self.log_path
+        if not path:
+            return
+        line = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._llock:
+            try:
+                try:
+                    size = os.path.getsize(path)
+                except FileNotFoundError:
+                    size = 0
+                if size + len(line) > ACP_LOG_MAX:
+                    return
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                log.debug("acp 자체 기록 실패: %s", e)
 
     def _on_update(self, params):
         """session/update 알림 중 usage_update(used·size)와 current_mode_update(권한 모드)만 최신값으로 둔다."""
@@ -9474,13 +9566,21 @@ def acp_tool_input(agent, tc):
 
 
 def acp_find_transcript(agent, sid, home):
-    """ACP 세션 id → 에이전트 기록 파일(Claude ~/.claude/projects/*/<id>.jsonl, Codex rollout-*-<id>.jsonl). 없으면 None."""
+    """ACP 세션 id → 에이전트 기록 파일. 없으면 None(OpenCode는 opencode.db, Cursor ACP는 meta.json뿐이라 없음).
+    Claude ~/.claude/projects/*/<id>.jsonl, Codex rollout-*-<id>.jsonl, Copilot session-state/<id>/events.jsonl,
+    Qwen projects/*/chats/<id>.jsonl, Gemini tmp/*/chats/session-*.jsonl 중 첫 줄 sessionId가 같은 것."""
     if not isinstance(sid, str) or not AGY_CID_RE.match(sid):
         return None
     if agent == "claude":
         pat = os.path.join(home, ".claude", "projects", "*", sid + ".jsonl")
     elif agent == "codex":
         pat = os.path.join(codex_sessions_dir(home), "*", "*", "*", "rollout-*-%s.jsonl" % sid)
+    elif agent == "copilot":
+        pat = os.path.join(copilot_dir(home), "session-state", sid, "events.jsonl")
+    elif agent == "qwen":
+        pat = os.path.join(qwen_dir(home), "projects", "*", "chats", sid + ".jsonl")
+    elif agent == "gemini":
+        return _gemini_transcript_by_sid(sid, home)
     else:
         return None
     for p in sorted(glob.glob(pat), reverse=True):
@@ -9489,6 +9589,28 @@ def acp_find_transcript(agent, sid, home):
         tp = hook_transcript_path(p, home)
         if tp:
             return tp
+    return None
+
+
+ACP_GEMINI_SCAN = 300  # Gemini 기록을 세션 id로 찾을 때 볼 최근 파일 수
+
+
+def _gemini_transcript_by_sid(sid, home):
+    """Gemini CLI 기록 폴더(tmp/*/chats/session-*.jsonl)에서 첫 줄 sessionId가 sid인 파일. 없으면 None."""
+    files = []
+    for p in glob.glob(os.path.join(gemini_dir(home), "tmp", "*", "chats", "session-*.jsonl")):
+        if not GEMINI_SESSION_RE.match(os.path.basename(p)):
+            continue
+        try:
+            st_ = os.stat(p, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st_.st_mode):
+            files.append((st_.st_mtime, p))
+    files.sort(reverse=True)
+    for _m, p in files[:ACP_GEMINI_SCAN]:
+        if _jsonl_first(p).get("sessionId") == sid:
+            return hook_transcript_path(p, home)
     return None
 
 
@@ -9523,6 +9645,12 @@ class AcpManager:
         self.state_path = None  # acp_sessions.json(None이면 저장하지 않는다)
         self.wall = time.time
         self._save_lock = threading.Lock()
+        self.keychain_run = subprocess.run   # opencode-local 키(macOS 키체인) 읽기
+        self.lease_wait = LEASE_WAIT_SEC
+        self.lease_max = LEASE_MAX_SEC
+        self.lease_renew = LEASE_RENEW_SEC
+        self.lease_pause = 2.0               # 202를 받고 다시 묻기 전 쉬는 시간(초, 멈춤을 보며)
+        self._lease_last = None              # 마지막으로 받은 임대 url(다음 프로세스를 띄울 때 먼저 쓴다)
 
     # --- 조회
     def manages(self, tid):
@@ -9578,7 +9706,7 @@ class AcpManager:
                 s["title"] = t
 
     def transcript_path(self, tid):
-        """ACP로 연 Claude Code·Codex 세션의 기록 파일(처음 찾으면 기억한다). 아직 없으면 None."""
+        """ACP로 연 세션의 기록 파일(네이티브는 처음 찾으면 기억한다, 없으면 own_log 자체 기록). 아직 없으면 None."""
         with self.lock:
             s = self.sessions.get(tid)
             if s is None or s.get("agent", "agy") == "agy":
@@ -9592,7 +9720,42 @@ class AcpManager:
                 s = self.sessions.get(tid)
                 if s is not None:
                     s["transcript"] = p
-        return p
+            return p
+        if ACP_AGENTS.get(agent, {}).get("own_log"):  # 네이티브 기록이 없다: 자체 기록(기억하지 않는다, 나중에 생길 수 있다)
+            own = self.own_log_path(tid)
+            if own and os.path.isfile(own) and not os.path.islink(own):
+                return own
+        return None
+
+    def own_log_path(self, tid):
+        """자체 기록 파일 경로(설정 폴더 acp_logs/<tid>.jsonl). 저장하지 않는 설치(state_path None)면 None."""
+        if not self.state_path or not isinstance(tid, str) or not ID_RE.match(tid):
+            return None
+        return os.path.join(os.path.dirname(self.state_path), ACP_LOG_DIR, tid + ".jsonl")
+
+    def _arm_log(self, conn, tid, agent):
+        """own_log 에이전트면 이 연결이 받는 알림을 자체 기록에 적기 시작한다(폴더 0700, 파일 0600)."""
+        if not ACP_AGENTS.get(agent, {}).get("own_log"):
+            return
+        path = self.own_log_path(tid)
+        if not path:
+            return
+        try:
+            d = os.path.dirname(path)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        except OSError as e:
+            log.debug("acp 자체 기록 폴더 실패: %s", e)
+            return
+        conn.log_path = path
+
+    def _drop_log(self, tid):
+        path = self.own_log_path(tid)
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def _live(self, tid):
         with self.lock:
@@ -9615,6 +9778,16 @@ class AcpManager:
                 raise ApiError(400, "not_installed")
             return [exe, "acp", "--process-per-session"], None
         spec = ACP_AGENTS[agent]
+        if agent == ACP_LOCAL_AGENT:
+            return self.local_launch(self._local_url_guess())
+        if spec.get("args") is not None:  # CLI 자체가 ACP를 말한다(어댑터·npm 없음)
+            exe = cat.executable(spec.get("exe") or agent)
+            if not exe:
+                raise ApiError(400, "not_installed")
+            dirs = agent_search_dirs(self.app.home, cat.path_env, cat.extra_dirs)
+            env = acp_child_env(spec, None, find_executable("node", dirs))
+            env.update(spec.get("extra_env") or {})
+            return [exe] + list(spec["args"]), env
         cli = cat.executable(agent)
         if not cli:
             raise ApiError(400, "not_installed")
@@ -9658,6 +9831,161 @@ class AcpManager:
         log.info("acp 어댑터 설치 시작 %s@%s → %s", pkg, ver, self._dir())
         raise ApiError(400, "installing")
 
+    # --- 로컬 모델(opencode-local): 설정 local_model, 키는 키체인, 선택적으로 GPU 중개기 임대
+    def local_cfg(self):
+        """설정 local_model 정리본 {model, base_url, context, keychain, lease_url, lease_mode}. model이 없거나 모델 주소를
+        정할 길(base_url·lease)이 없으면 None."""
+        v = self.app.cfg.get("local_model")
+        if not isinstance(v, dict):
+            return None
+        model = v.get("model")
+        if not isinstance(model, str) or not model.strip() or len(model) > 200:
+            return None
+
+        def url(x):
+            return x.rstrip("/") if isinstance(x, str) and x.startswith(("http://", "https://")) and len(x) < 500 \
+                else None
+        ctx = v.get("context")
+        kc = v.get("api_key_keychain")
+        lease = v.get("lease") if isinstance(v.get("lease"), dict) else {}
+        out = {"model": model.strip(), "base_url": url(v.get("base_url")),
+               "context": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None,
+               "keychain": ((kc["service"], kc["account"]) if isinstance(kc, dict)
+                            and all(isinstance(kc.get(k), str) and kc[k] for k in ("service", "account")) else None),
+               "lease_url": url(lease.get("url")),
+               "lease_mode": lease.get("mode") if isinstance(lease.get("mode"), str) and lease["mode"] else "llm"}
+        if not out["base_url"] and not out["lease_url"]:
+            return None
+        return out
+
+    def local_key(self, lc):
+        """키체인(security find-generic-password -s 서비스 -a 계정 -w)의 키. 없거나 못 읽으면 None. 로그에 남기지 않는다."""
+        if not lc or not lc["keychain"] or IS_WINDOWS:
+            return None
+        service, account = lc["keychain"]
+        try:
+            r = self.keychain_run(["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                                  capture_output=True, text=True, timeout=10, shell=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        key = (r.stdout or "").strip() if r.returncode == 0 else ""
+        return key or None
+
+    def _local_url(self, lease_url):
+        lc = self.local_cfg() or {}
+        return lc.get("base_url") or lease_url.rstrip("/") + "/v1"
+
+    def _local_url_guess(self):
+        """턴 전에 프로세스를 띄울 때(새 대화의 session/new) 쓸 모델 주소: base_url, 아니면 마지막 임대 url, 아니면
+        중개기 주소(임시. 첫 턴에 받은 임대 url과 다르면 다시 띄운다)."""
+        lc = self.local_cfg()
+        if lc is None:
+            raise ApiError(400, "not_installed", detail="local_model")
+        return lc["base_url"] or (self._lease_last or lc["lease_url"]) + "/v1"
+
+    def local_launch(self, url):
+        """opencode-local 실행 (argv, env): OpenCode에 OpenAI 호환 제공자 하나와 묻는 권한을 넣는다."""
+        lc = self.local_cfg()
+        if lc is None:
+            raise ApiError(400, "not_installed", detail="local_model")
+        cat = self.app.agent_catalog
+        exe = cat.executable("opencode")
+        if not exe:
+            raise ApiError(400, "not_installed")
+        model = lc["model"]
+        conf = {"provider": {LOCAL_PROVIDER: {
+                    "npm": "@ai-sdk/openai-compatible", "name": "Local",
+                    "options": {"baseURL": url, "apiKey": self.local_key(lc) or "local"},
+                    "models": {model: {"name": model, "limit": {"context": lc["context"] or LOCAL_CONTEXT_DEFAULT,
+                                                                 "output": LOCAL_OUTPUT_TOKENS}}}}},
+                "model": "%s/%s" % (LOCAL_PROVIDER, model), "permission": dict(OPENCODE_ASK_PERMISSION)}
+        dirs = agent_search_dirs(self.app.home, cat.path_env, cat.extra_dirs)
+        env = acp_child_env(ACP_AGENTS[ACP_LOCAL_AGENT], None, find_executable("node", dirs))
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(conf)
+        return [exe] + list(ACP_AGENTS[ACP_LOCAL_AGENT]["args"]), env
+
+    def _leased(self, agent):
+        if agent != ACP_LOCAL_AGENT:
+            return False
+        lc = self.local_cfg()
+        return bool(lc and lc["lease_url"])
+
+    def _cancelled(self, tid):
+        with self.lock:
+            s = self.sessions.get(tid)
+            return bool(s is None or s.get("cancel"))
+
+    def _lease_http(self, base, path, data, key, timeout):
+        """(상태 코드, dict). 연결 실패는 (None, {}). 키는 머리글에만 싣고 어디에도 남기지 않는다."""
+        req = urllib.request.Request(base + path, method="POST", data=json.dumps(data).encode("utf-8"),
+                                     headers={"Authorization": "Bearer " + (key or ""),
+                                              "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                status, raw = r.status, r.read(1 << 20)
+        except urllib.error.HTTPError as e:
+            with e:
+                status, raw = e.code, e.read(1 << 20)
+        except (urllib.error.URLError, OSError, ValueError):
+            return None, {}
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {}
+        return status, body if isinstance(body, dict) else {}
+
+    def _lease_acquire(self, tid, cwd):
+        """GPU 임대를 받는다: {"id","url","base","key","stop"} (renew 스레드가 돈다). 멈춤을 누르면 None.
+        200 → 받음, 202 → 다시(lease_max초까지), 401·연결 실패·그 밖 → AcpError(턴 오류 문구)."""
+        lc = self.local_cfg()
+        if lc is None or not lc["lease_url"]:
+            raise AcpError("lease: not configured")
+        base, key = lc["lease_url"], self.local_key(lc)
+        payload = {"mode": lc["lease_mode"], "holder": "sheltie %s" % tid, "wait": self.lease_wait, "gpu": LEASE_GPU,
+                   "owner": {"host": socket.gethostname(), "cwd": cwd, "pid": os.getpid()}}
+        end = time.monotonic() + self.lease_max
+        while True:
+            if self._cancelled(tid):
+                return None
+            status, body = self._lease_http(base, "/acquire", payload, key, self.lease_wait + 15)
+            if status == 200 and isinstance(body.get("lease_id"), str) and isinstance(body.get("url"), str) \
+                    and body["url"].startswith(("http://", "https://")):
+                break
+            if status == 202:
+                if time.monotonic() >= end:
+                    raise AcpError("lease: timeout")
+                deadline = time.monotonic() + self.lease_pause  # 바로 202를 주는 경우(정비 중)에 쉬지 않고 묻지 않게
+                while time.monotonic() < deadline and not self._cancelled(tid):
+                    time.sleep(0.05)
+                continue
+            if status == 401:
+                raise AcpError("lease: unauthorized (401)")
+            if status is None:
+                raise AcpError("lease: broker unreachable")
+            raise AcpError("lease: HTTP %d" % status)
+        if self._cancelled(tid):  # 받는 사이에 멈춤: 바로 돌려준다
+            self._lease_http(base, "/release", {"lease_id": body["lease_id"]}, key, 10)
+            return None
+        url = body["url"].rstrip("/")
+        self._lease_last = url
+        lease = {"id": body["lease_id"], "url": url, "base": base, "key": key, "stop": threading.Event()}
+
+        def renew():
+            while not lease["stop"].wait(self.lease_renew):
+                st, _b = self._lease_http(base, "/renew", {"lease_id": lease["id"]}, key, 10)
+                if st != 200:
+                    log.warning("GPU 임대 연장 실패 %s: %s", tid, st)
+        threading.Thread(target=renew, name="acp-lease-renew", daemon=True).start()
+        log.info("GPU 임대 받음 %s", tid)
+        return lease
+
+    def _lease_release(self, lease):
+        if not lease:
+            return
+        lease["stop"].set()
+        st, _b = self._lease_http(lease["base"], "/release", {"lease_id": lease["id"]}, lease["key"], 10)
+        log.info("GPU 임대 반납 (%s)", st)
+
     # --- 연결
     def _open(self, launch, cwd):
         argv, env = launch
@@ -9667,6 +9995,7 @@ class AcpManager:
         except OSError as e:
             raise AcpError("spawn failed: %s" % str(e)[:150])
         conn = AcpConn(proc, self._on_request, self._on_close, pgid=None if IS_WINDOWS else proc.pid)
+        conn.base_url = local_launch_url(env)  # opencode-local이 붙은 모델 주소(임대 url이 바뀌면 다시 띄운다)
         try:
             conn.request("initialize", {"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}, timeout=AGY_ACP_INIT_SEC)
@@ -9689,6 +10018,18 @@ class AcpManager:
         mode = to or cur
         if isinstance(mode, str) and 0 < len(mode) <= 64:
             conn.mode = mode
+        self._safe_config(agent, conn, sid, res)
+
+    def _safe_config(self, agent, conn, sid, res):
+        """우회 설정(safe_config, 예 Copilot allow_all)이 켜져 있거나 응답에 없으면 묻는 값으로 바꾼다. 못 바꾸면 AcpError."""
+        want = ACP_AGENTS[agent].get("safe_config") or {}
+        opts = res.get("configOptions") if isinstance(res.get("configOptions"), list) else []
+        for cid, (safe, bad) in want.items():
+            cur = next((o.get("currentValue") for o in opts if isinstance(o, dict) and o.get("id") == cid), None)
+            if cur is None or cur in bad:
+                conn.request("session/set_config_option", {"sessionId": sid, "configId": cid, "value": safe},
+                             timeout=AGY_ACP_INIT_SEC)
+                log.info("acp 설정 %s %s → %s (%s)", cid, cur, safe, agent)
 
     def _register(self, tid, agent, sid, cwd, conn):
         conn.tid, conn.sid = tid, sid
@@ -9712,8 +10053,21 @@ class AcpManager:
         """새 대화: 연결·session/new까지 하고 tid를 돌려준다. 첫 prompt는 백그라운드로 돈다."""
         conn = None
         try:
-            conn = self._open(launch, cwd)
-            res = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=AGY_ACP_INIT_SEC)
+            for attempt in (1, 2):
+                try:
+                    conn = self._open(launch, cwd)  # initialize 실패면 _open이 닫고 AcpError
+                    res = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=AGY_ACP_INIT_SEC)
+                    break
+                except AcpError as e:
+                    # 세션을 만들기 전에 프로세스가 끝났다(실측 opencode 1.19.6: 다른 opencode와 같은 순간에 뜰 때 드물게
+                    # "connection closed"): 아직 아무것도 안 만들었으니 한 번만 다시 띄운다. 오류 응답·시간 초과는 그대로
+                    if attempt == 2 or e.code is not None or str(e) not in ("closed", "connection closed"):
+                        raise
+                    log.warning("acp 시작 중 끊김, 다시 띄움 (%s): %s", agent, e)
+                    if conn is not None:
+                        conn.close()
+                    conn = None
+                    time.sleep(ACP_RESPAWN_PAUSE)
             sid = res.get("sessionId")
             tid = hook_session_tid(sid) if isinstance(sid, str) and AGY_CID_RE.match(sid) else None
             if not tid:
@@ -9725,14 +10079,28 @@ class AcpManager:
             raise ApiError(502, ACP_AGENTS[agent]["fail"], detail=str(e)[:200])
         app = self.app
         self._register(tid, agent, sid, cwd, conn)
+        self._arm_log(conn, tid, agent)
         self._set_title(tid, prompt)
-        app.hooks.touch(tid, agent, {"session_id": sid, "cwd": cwd}, app.home)
+        app.hooks.touch(tid, agent, self._hook_body(tid, agent, sid, cwd), app.home)
         self.save()
         app.hooks.claim_agy_turn(tid)
+        app.tracker.gate_done(tid)  # 끝남 알림은 폰 글 하나당 한 번(멈춤으로 끝난 턴은 알리지 않는다): 훅 없는 에이전트도
         app.tracker.arm_done(tid)
         app._hook_observe(tid)
-        threading.Thread(target=self._turn, args=(tid, conn, sid, prompt), name="acp-turn", daemon=True).start()
+        threading.Thread(target=self._send_bg, args=(tid, agent, launch, sid, cwd, prompt, conn), name="acp-turn",
+                         daemon=True).start()
         return tid
+
+    def _hook_body(self, tid, agent, sid, cwd):
+        """훅 세션 등록 body: OpenCode는 opencode.db, 그 밖은 찾은 기록 파일."""
+        body = {"session_id": sid, "cwd": cwd}
+        if agent in HOOK_OPENCODE_AGENTS:
+            body["opencode_db"] = opencode_db(self.app.home)
+        elif agent != "agy":
+            tp = self.transcript_path(tid)
+            if tp:
+                body["transcript_path"] = tp
+        return body
 
     def send(self, tid, agent, launch, sid, cwd, text):
         """이어 말하기(begin_agy_send·begin_acp_send로 working을 이미 잠갔다): 살아 있는 연결이면 그 세션에, 아니면 새
@@ -9747,12 +10115,45 @@ class AcpManager:
                 s["busy"] = True
                 s["cancel"] = False
         self._set_title(tid, text)  # 제목이 없던 옛 항목은 이어 말한 첫 글로
+        self.app.tracker.gate_done(tid)
         self.app.tracker.arm_done(tid)
         threading.Thread(target=self._send_bg, args=(tid, agent, launch, sid, cwd, text), name="acp-send",
                          daemon=True).start()
 
-    def _send_bg(self, tid, agent, launch, sid, cwd, text):
-        conn = self._live(tid)
+    def _send_bg(self, tid, agent, launch, sid, cwd, text, conn=None):
+        """턴 하나(백그라운드): (opencode-local이면 GPU 임대) → 연결(없으면 session/load로 다시 연다) → prompt →
+        임대 반납 → 턴 끝 처리. 임대는 턴 끝 처리보다 먼저 놓는다(다음 턴이 바로 다시 받을 수 있게)."""
+        held = {}
+        try:
+            stop, error = self._turn_body(tid, agent, launch, sid, cwd, text, conn, held)
+        except Exception:  # noqa: BLE001
+            log.warning("acp 턴 처리 오류 %s", tid, exc_info=True)
+            stop, error = None, "internal error"
+        finally:
+            self._lease_release(held.get("lease"))
+        self._end_turn(tid, stop, error=error)
+
+    def _turn_body(self, tid, agent, launch, sid, cwd, text, conn, held):
+        if self._leased(agent):
+            try:
+                lease = self._lease_acquire(tid, cwd)
+            except AcpError as e:
+                return None, str(e)
+            if lease is None:
+                return "cancelled", None  # 임대를 기다리다 멈춤
+            held["lease"] = lease
+            want = self._local_url(lease["url"])
+            try:
+                launch = self.local_launch(want)
+            except ApiError as e:
+                return None, "local model: %s" % e.body.get("error")
+            live = conn or self._live(tid)
+            if live is not None and getattr(live, "base_url", None) != want:
+                log.info("acp 로컬 모델 주소가 바뀜 %s: 프로세스를 다시 띄운다", tid)
+                live.close()
+                live = None
+            conn = live
+        conn = conn or self._live(tid)
         if conn is None:
             try:
                 conn = self._open(launch, cwd)
@@ -9765,15 +10166,20 @@ class AcpManager:
                     res = conn.request("session/resume", params, timeout=AGY_ACP_INIT_SEC)
                 self._safe_mode(agent, conn, sid, res)
                 self._register(tid, agent, sid, cwd, conn)
+                self._arm_log(conn, tid, agent)  # load 응답 뒤부터: load가 다시 보낸 지난 대화는 적지 않는다
             except AcpError as e:
                 log.warning("acp 열기 실패 %s: %s", tid, e)
                 if conn is not None:
                     conn.close()
-                self._end_turn(tid, None, error=str(e))
-                return
-        self._turn(tid, conn, sid, text)
+                return None, str(e)
+        return self._prompt(tid, conn, sid, text)
 
     def _turn(self, tid, conn, sid, text):
+        stop, error = self._prompt(tid, conn, sid, text)
+        self._end_turn(tid, stop, error=error)
+
+    def _prompt(self, tid, conn, sid, text):
+        """session/prompt 하나 → (stopReason, 오류 문구 또는 None)."""
         stop = None
         error = None
         with self.lock:
@@ -9783,6 +10189,8 @@ class AcpManager:
             if skip:
                 stop = "cancelled"
             else:
+                conn.log_append({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}}}})
                 res = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
                 stop = res.get("stopReason")
         except AcpError as e:
@@ -9792,7 +10200,7 @@ class AcpManager:
                 cancelled = bool(s and s.get("cancel"))
             if not cancelled and str(e) not in ("closed", "connection closed"):
                 error = str(e)
-        self._end_turn(tid, stop, error=error)
+        return stop, error
 
     def _end_turn(self, tid, stop, error=None):
         """턴 끝(응답·오류·취소): 남은 승인 카드를 치우고 working이면 done으로 덮는다(취소는 끝남 알림을 내지 않는다).
@@ -9810,13 +10218,9 @@ class AcpManager:
                 agent, sid, cwd = s.get("agent", "agy"), s.get("sid"), s.get("cwd")
         for h in holds:
             self.app.hooks.finish(h, "gone")
-        if agent in ACP_HC_AGENTS:
+        if agent and agent != "agy":
             # 훅이 없는(어댑터가 띄운 claude는 훅을 넘긴다) 세션도 24시간 안 쓴 세션 정리에 걸리지 않게 본 시각을 갱신한다
-            body = {"session_id": sid, "cwd": cwd}
-            tp = self.transcript_path(tid)
-            if tp:
-                body["transcript_path"] = tp
-            self.app.hooks.touch(tid, agent, body, self.app.home)
+            self.app.hooks.touch(tid, agent, self._hook_body(tid, agent, sid, cwd), self.app.home)
         if error is None and agent == "codex" and stop != "cancelled":
             tp = self.transcript_path(tid)
             error = codex_turn_error(tp) if tp else None  # codex-acp는 모델 미지원도 end_turn으로 끝낸다(실측 2.13.0)
@@ -9912,10 +10316,14 @@ class AcpManager:
         gone = [t for t, _s in idle if not self.app.hooks.has(t)]
         if gone:
             with self.lock:
+                dropped = []
                 for t in gone:
                     s = self.sessions.get(t)
                     if s is not None and s["conn"] is None and not s["busy"] and not s["holds"]:
                         del self.sessions[t]
+                        dropped.append(t)
+            for t in dropped:
+                self._drop_log(t)
             self.save()
         return len(stale)
 
@@ -9978,11 +10386,7 @@ class AcpManager:
                 self.sessions[tid] = {"agent": agent, "conn": None, "sid": sid, "cwd": cwd, "busy": False,
                                       "last": self.clock(), "wall": last, "holds": [], "cancel": False,
                                       "transcript": None, "title": title}
-            body = {"session_id": sid, "cwd": cwd}
-            tp = self.transcript_path(tid)
-            if tp:
-                body["transcript_path"] = tp
-            app.hooks.touch(tid, agent, body, app.home)
+            app.hooks.touch(tid, agent, self._hook_body(tid, agent, sid, cwd), app.home)
             with app.hooks.lock:
                 hs = app.hooks.sessions.get(tid)
                 if hs is not None:
@@ -10001,6 +10405,16 @@ class AcpManager:
 
 
 AgyAcp = AcpManager  # 옛 이름(agy만 다루던 때)
+
+
+def local_launch_url(env):
+    """opencode-local 실행 환경(OPENCODE_CONFIG_CONTENT)의 모델 주소. 다른 실행이면 None."""
+    try:
+        conf = json.loads((env or {}).get("OPENCODE_CONFIG_CONTENT") or "null")
+        url = conf["provider"][LOCAL_PROVIDER]["options"]["baseURL"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return url if isinstance(url, str) else None
 
 
 def acp_child_env(spec, cli, node):
@@ -11021,6 +11435,15 @@ class App:
             raise ApiError(400, "bad_hook")
         if ev not in HOOK_EVENTS:
             return None  # 우리가 등록하지 않은 이벤트: 세션을 만들지 않는다
+        acp_owned = agent != "agy" and self.acp.target(tid) is not None
+        if acp_owned and (ev == "SessionEnd" or (self.acp.manages(tid) and ev != "PermissionRequest"
+                                                and ev != "PreToolUse")):
+            # ACP로 연 세션(Qwen·OpenCode는 ACP 자식 안에서도 훅·플러그인이 돈다): 상태(작업 중·끝남)와 목록은 ACP가
+            # 정한다. 프로세스를 끌 때 오는 SessionEnd로 목록에서 지우지 않고, 턴 중 UserPromptSubmit·Stop이 턴 수·끝남
+            # 알림을 바꾸지 않게 넘긴다. 도구 승인 훅은 아래에서 {}로 넘긴다.
+            return None
+        if acp_owned and self.acp.manages(tid):
+            return {}  # 도구 승인은 session/request_permission이 묻는다(opencode-local은 훅 이름이 opencode라 여기서)
         if ev in HOOK_TOOL_DONE_EVENTS:
             # 모든 도구마다 온다: 세션을 만들거나 건드리지 않고, 붙잡힌 같은 요청이 있을 때만 푼다. 출력은 없다.
             if agent == "claude" and self.hooks.release_tool(tid, body.get("tool_name"), body.get("tool_input")):
@@ -11390,7 +11813,7 @@ class App:
             agent = self.hooks.get(tid)["agent"]
         except HcError:
             return sid, None, False
-        if agent == "opencode":
+        if agent in HOOK_OPENCODE_AGENTS:
             return sid, hook_opencode_db(path, self.home), True
         tp = hook_transcript_path(path, self.home)
         if tp is None and agent == "agy":
@@ -11785,11 +12208,16 @@ class App:
     def _context(self, tid, agent, path):
         """맥락 크기 {used,size,agent} 또는 None. 읽기 실패가 대화 응답을 깨지 않는다."""
         try:
-            if agent not in ("agy", "claude", "codex"):
-                return None
-            live = self.acp.context(tid)  # ACP 세션: 어댑터가 알린 usage_update가 파일 계산보다 맞다
-            if live is not None or agent == "agy" or not path:
+            live = self.acp.context(tid)  # ACP 세션: 에이전트가 알린 usage_update가 파일 계산보다 맞다
+            if live is not None:
+                if live["agent"] in (ACP_LOCAL_AGENT, "qwen"):
+                    # 로컬 모델: OpenCode는 설정에 적은 창을, Qwen은 1,000,000을 알린다(실측 0.28.3) → 설정 context
+                    lc = self.acp.local_cfg()
+                    if lc and lc["context"]:
+                        live["size"] = lc["context"]
                 return live
+            if agent not in ("claude", "codex") or not path:
+                return None
             return claude_context(path, self.home) if agent == "claude" else codex_context(path)
         except Exception:  # noqa: BLE001
             log.debug("맥락 크기 읽기 실패 %s", tid, exc_info=True)
@@ -11899,15 +12327,15 @@ class App:
             else:
                 validate_text(prompt)
         agent = body.get("agent")
-        if agent is None or agent == "claude":
-            agent_id = "claude"
-        elif agent == "agy":
-            return self._acp_start("agy", p, prompt)
-        else:
-            agent_id = agent
-            argv = self.agent_catalog.launch_argv(agent_id, prompt)  # 400: unknown_agent·not_installed·prompt_unsupported
-        if agent_id in ACP_HC_AGENTS and (agent_id in self._acp_config() or not self._hc_available()):
+        agent_id = "claude" if agent is None else agent
+        if agent_id == ACP_LOCAL_AGENT and self.acp.local_cfg() is None:
+            raise ApiError(400, "unknown_agent")
+        if not isinstance(agent_id, str) or (agent_id not in AGENT_BY_ID and agent_id != ACP_LOCAL_AGENT):
+            raise ApiError(400, "unknown_agent")
+        if self._acp_route(agent_id, prompt):
             return self._acp_start(agent_id, p, prompt)
+        if agent_id != "claude":
+            argv = self.agent_catalog.launch_argv(agent_id, prompt)  # 400: not_installed·prompt_unsupported
         try:
             if agent_id == "claude":
                 r = (self.hc.run_claude(p, prompt, exe=self.agent_catalog.executable("claude"))
@@ -11926,6 +12354,17 @@ class App:
         log.info("새 에이전트 %s (%s)", addr, agent_id)
         return {"id": addr}
 
+    def _acp_route(self, agent_id, prompt):
+        """이 에이전트를 지금 시작하면 ACP로 여는가. agy·opencode-local은 늘, hc 경로도 있는 에이전트는 설정 acp_agents·
+        hc 없음·(hc가 첫 지시를 못 받는데 지시가 있음)일 때. 그 밖(amp·grok)은 hc."""
+        if agent_id in ("agy", ACP_LOCAL_AGENT):
+            return True
+        if agent_id not in ACP_HC_AGENTS:
+            return False
+        if agent_id in self._acp_config() or not self._hc_available():
+            return True
+        return bool(prompt) and agent_id != "claude" and not AGENT_BY_ID[agent_id][3]
+
     def _acp_config(self):
         """설정 acp_agents(예 ["claude","codex"]): hc가 있어도 ACP로 여는 에이전트."""
         v = self.cfg.get("acp_agents")
@@ -11937,8 +12376,8 @@ class App:
         return True if check is None else bool(check())
 
     def _acp_start(self, agent, path, prompt):
-        """ACP로 새 세션(agy·Claude Code·Codex). ACP는 첫 지시가 있어야 턴을 시작한다(지시가 없으면 어댑터 설치도
-        시작하지 않는다)."""
+        """ACP로 새 세션(agy·Claude Code·Codex·Gemini·Copilot·Cursor·OpenCode·Qwen·opencode-local). ACP는 첫 지시가
+        있어야 턴을 시작한다(지시가 없으면 어댑터 설치도 시작하지 않는다)."""
         if not prompt:
             raise ApiError(400, "prompt_required")
         launch = self.acp.launch(agent)  # 400: not_installed·installing
@@ -11952,6 +12391,9 @@ class App:
         warm_subscriptions()  # 캐시가 비었거나 낡았으면 뒤에서 채운다: 다음 catalog부터 한도가 보인다
         roles = self.roles.get()
         agents = self.agent_catalog.entries()
+        lc = self.acp.local_cfg()
+        if lc is not None and self.agent_catalog.installed().get("opencode"):
+            agents.append({"id": ACP_LOCAL_AGENT, "name": "OpenCode · 로컬", "installed": True, "prompt": True})
         hc = self._hc_available()
         for a in agents:
             # hc 없는 설치: ACP로 못 여는 에이전트는 시작할 수 없다. 옛 앱은 installed만 보고 숨기고, 새 앱은 needs_hc로
@@ -11959,6 +12401,11 @@ class App:
             a["needs_hc"] = bool(not hc and a["id"] not in ACP_AGENTS and a["installed"])
             if a["needs_hc"]:
                 a["installed"] = False
+            # prompt: 첫 지시를 넘길 수 있는가(hc 인자 `-- 지시`가 확인됐거나 ACP로 열 수 있다). hc 실행 인자는
+            # agent_argv가 AGENT_CATALOG 상수로만 정한다(ACP로 열 수 있다고 hc 인자에 지시를 붙이지 않는다).
+            a["prompt"] = bool(a["prompt"] or a["id"] in ACP_AGENTS)
+            # prompt_required: 지금 시작하면 ACP로 열려 첫 지시 없이는 400 prompt_required
+            a["prompt_required"] = self._acp_route(a["id"], None)
             a["limit"] = agent_limit(a["id"], subs)
         order = [roles[r] for r in AGENT_ROLES if roles.get(r)] + ["claude", "codex", "agy"]
         ok = {a["id"]: a["installed"] and a["prompt"] and not (a["limit"] or {}).get("exhausted") for a in agents}

@@ -36,10 +36,19 @@
     back: '<svg class="ico" viewBox="0 0 16 16"><path d="M10 3L5 8l5 5"/></svg>',
     stop: '<svg viewBox="0 0 10 10"><rect width="10" height="10" rx="2"/></svg>',
   };
+  // 에이전트 id → 마크. opencode-local 처럼 '-' 뒤가 붙은 id 는 앞부분의 마크. 단색(codex·cursor·copilot)은 마스크로 그려 글자색을 따른다.
+  const MARK_IMG = { claude: "agent-claude.svg", agy: "agent-agy.png", amp: "agent-amp.svg", gemini: "agent-gemini.svg", opencode: "agent-opencode.svg", qwen: "agent-qwen.svg" };
+  const MARK_MASK = { codex: "agent-codex.svg", cursor: "agent-cursor.svg", copilot: "agent-copilot.svg" };
   function mark(kind) {
-    if (kind === "claude") return '<img class="mark" src="marks/agent-claude.svg" alt="Claude">';
-    if (kind === "agy") return '<img class="mark" src="marks/agent-agy.png" alt="Antigravity">';
+    const base = String(kind || "").split("-")[0];
+    const label = esc(agentName(kind));
+    if (MARK_IMG[base]) return `<img class="mark" src="marks/${MARK_IMG[base]}" alt="${label}">`;
+    if (MARK_MASK[base]) return `<span class="mark mask" data-m="marks/${MARK_MASK[base]}" role="img" aria-label="${label}"></span>`;
     return '<span class="mark mask" data-m="marks/agent-codex.svg" role="img" aria-label="Codex"></span>';
+  }
+  function agentName(id) {
+    const e = (S.catalog || []).find((a) => a.id === id);
+    return (e && e.name) || AGENT_NAME[id] || id || "";
   }
   const md = window.SheltieMd.md; // md.js
 
@@ -125,7 +134,7 @@
             const st = statusOf(t);
             const when = sinceText(t);
             return `<button class="row" data-act="select" data-id="${esc(t.id)}" aria-current="${!S.creating && S.selected === t.id}">
-              ${mark(t.agent_kind)}
+              ${mark(t.agent || t.agent_kind)}
               <div><div class="row-title">${esc(t.title)}</div><div class="row-meta"><span class="st-${st.cls}">${st.label}</span>${when ? " · " + when : ""}</div></div>
               ${A.isUnseen(t, S.seen) ? '<span class="unseen-dot" role="img" aria-label="새 답"></span>' : "<span></span>"}</button>`;
           }).join(""));
@@ -173,8 +182,8 @@
     const canStop = t.state === "working" && t.caps.includes("cancel");
     const canSend = t.caps.includes("send");
 
-    html += `<div class="m-head"><button class="back" data-act="back" aria-label="목록">${I.back}</button>${mark(t.agent_kind)}
-      <div class="m-title"><h1>${esc(t.title)}</h1><div class="m-sub"><span class="st-${st.cls}">${st.label}</span><span class="sep">·</span>${esc(AGENT_NAME[t.agent_kind] || t.agent_kind)}<span class="sep">·</span>${t.cwd_rel == null ? "기타" : esc(folderLabel(t.cwd_rel))}${t.branch ? `<span class="sep">·</span>${esc(t.branch)}` : ""}</div></div></div>`;
+    html += `<div class="m-head"><button class="back" data-act="back" aria-label="목록">${I.back}</button>${mark(t.agent || t.agent_kind)}
+      <div class="m-title"><h1>${esc(t.title)}</h1><div class="m-sub"><span class="st-${st.cls}">${st.label}</span><span class="sep">·</span>${esc(agentName(t.agent || t.agent_kind))}<span class="sep">·</span>${t.cwd_rel == null ? "기타" : esc(folderLabel(t.cwd_rel))}${t.branch ? `<span class="sep">·</span>${esc(t.branch)}` : ""}</div></div></div>`;
     const sp = A.statusParts(tr.status);
     const stLine = sp.length ? `<span class="ctx-st">${sp.map(esc).join('<span class="sep">·</span>')}</span>` : "";
     const over = cp > 100 ? " over" : "";
@@ -268,12 +277,10 @@
       ${free ? `<div class="free"><input class="field" id="ft" placeholder="직접 입력" autocomplete="off"><button class="btn" data-act="freetext"${dis}>보내기</button></div>` : ""}${err}</div>`;
   }
 
-  const NEW_AGENTS = [["claude", "Claude Code", "구독 로그인"], ["agy", "Antigravity", "Gemini Pro 구독"], ["codex", "Codex", "ChatGPT 로그인"]];
+  const AGENT_NOTE = { claude: "구독 로그인", agy: "Gemini Pro 구독", codex: "ChatGPT 로그인" };
+  // catalog 순서 그대로. 옛 서버(필드 없음)에서도 깨지지 않게 installed 만 본다.
   function newAgents() {
-    return NEW_AGENTS.map(([id, name, note]) => {
-      const e = (S.catalog || []).find((a) => a.id === id);
-      return { id, name: e ? e.name : name, note, installed: e ? !!e.installed : false };
-    });
+    return (S.catalog || []).filter((e) => e && e.id).map((e) => ({ id: e.id, name: e.name || e.id, note: e.note || AGENT_NOTE[e.id] || "", installed: !!e.installed }));
   }
   const ROLES = [["plan", "계획"], ["build", "구현"]];
   function limitWhen(iso) {
@@ -296,9 +303,14 @@
     const fb = e.fallback ? catalogEntry(e.fallback) : null;
     return `<div class="limit-warn"><span class="auth-err" role="alert">${esc(text)}</span>${fb ? `<button class="btn" data-act="fallback" data-id="${esc(fb.id)}">대신 ${esc(fb.name)} 쓰기</button>` : ""}</div>`;
   }
+  function noPromptHtml() {
+    const e = catalogEntry(S.draftAgent);
+    if (!e || e.prompt !== false) return "";
+    return `<p class="hint np">${esc(e.name)}은(는) 첫 지시를 받지 못해요. 시작한 뒤 답장으로 보내 주세요.</p>`;
+  }
   function newHtml() {
     const ag = newAgents().map((a) => `<button class="agent-row" role="radio" aria-checked="${S.draftAgent === a.id}" data-act="agent" data-id="${a.id}" ${a.installed ? "" : "disabled"}>
-      ${mark(a.id)}<div><b>${esc(a.name)}</b> <small>${esc(a.note)}</small></div><span class="radio"></span></button>`).join("");
+      ${mark(a.id)}<div><b>${esc(a.name)}</b>${a.note ? ` <small>${esc(a.note)}</small>` : ""}</div><span class="radio"></span></button>`).join("");
     const chips = (S.draftPath && S.dirs.length ? S.dirs.map((d) => S.draftPath + "/" + d) : S.recent.length ? S.recent : S.dirs).slice(0, 8);
     return `<div class="m-head"><button class="back" data-act="back" aria-label="목록">${I.back}</button></div>
       <div class="new-wrap"><div class="new-col"><h1>새 세션</h1>
@@ -308,6 +320,7 @@
       ${S.folderError ? `<div class="auth-err" role="alert">${esc(S.folderError)}</div>` : ""}
       <div class="chips">${chips.map((r) => `<button data-act="path" data-p="${esc(r)}">~/${esc(r)}</button>`).join("")}</div>
       <label class="lbl" for="pp">첫 프롬프트</label><textarea class="field" id="pp" autocomplete="off" autocorrect="off" spellcheck="false" writingsuggestions="false" data-gramm="false" placeholder="에이전트에게 맡길 일을 적어 주세요"></textarea>
+      ${noPromptHtml()}
       ${S.newError ? `<div class="auth-err" role="alert">${esc(S.newError)}</div>` : ""}
       <div class="form-actions"><button class="btn primary" data-act="start" disabled>시작</button><button class="btn" data-act="cancelNew">취소</button></div></div></div>`;
   }
@@ -320,7 +333,7 @@
   function updateStart() {
     const b = $('[data-act="start"]'), pp = $("#pp");
     if (!b || !pp) return;
-    b.disabled = !!S.busy || (S.draftAgent === "agy" && !pp.value.trim());
+    b.disabled = !!S.busy || (((S.draftAgent === "agy") || (catalogEntry(S.draftAgent) || {}).prompt_required === true) && !pp.value.trim());
   }
 
   function renderAuth() {

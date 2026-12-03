@@ -298,6 +298,7 @@ textarea.field { resize: none; overflow: hidden; min-height: 120px; line-height:
   .dock { padding: 0 var(--s3) var(--s3); }
   .u > div { max-width: 88%; }
   .hint { display: none; }
+  .hint.np { display: block; }
   .card { padding: var(--s3); }
   .new-col { padding: var(--s5) var(--s4); }
 }
