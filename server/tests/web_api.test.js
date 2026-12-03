@@ -105,3 +105,25 @@ test("폴링은 겹치지 않고 숨겨진 탭은 건너뛴다", async () => {
   assert.equal(runs, 2);
   p.stop();
 });
+
+test("statusParts: 모델·노력·캐시·권한 모드, 모르는 값과 없는 값은 뺀다", () => {
+  assert.deepStrictEqual(A.statusParts({ model_label: "Opus 5.5", cache_hit: 99, cache_hit_avg: 98.4, permission_mode: "bypassPermissions", effort: "medium" }),
+    ["Opus 5.5", "노력 중간", "캐시 99% (평균 98%)", "권한 무시"]);
+  assert.deepStrictEqual(A.statusParts({ model_label: "gpt-6-sol", cache_hit: null, cache_hit_avg: 50, permission_mode: "on-request", effort: null }),
+    ["gpt-6-sol", "캐시 평균 50%", "상황별 묻기"]);
+  assert.deepStrictEqual(A.statusParts({ cache_hit: 99, cache_hit_avg: 99.2, permission_mode: "default", effort: "xhigh" }), ["노력 최상", "캐시 99%", "매번 묻기"]);
+  assert.deepStrictEqual(A.statusParts({ model_label: null, cache_hit: 0, permission_mode: "toString", effort: "__proto__" }), ["캐시 0%"]);
+  assert.deepStrictEqual(A.statusParts({ cache_hit: 120, permission_mode: "weird" }), []);
+  assert.deepStrictEqual(A.statusParts(null), []);
+  assert.deepStrictEqual(A.statusParts(undefined), []);
+});
+
+test("groupSessions: 최근 활동순(폴더·세션), 대기 폴더는 맨 위, 시각 없는 세션은 뒤", () => {
+  const T = (id, state, rel, ms) => A.normalizeTerminal({ id, title: id, state, status: { state }, cwd_rel: rel, status_ms: ms, caps: [] });
+  const list = [T("old", "idle", "x", 1000), T("new", "done", "y", 5000), T("mid", "idle", "x", 3000), T("none", "idle", "x"),
+    T("w", "working", "z", 100), T("b", "blocked", "q", 50)];
+  const g = A.groupSessions(list);
+  assert.deepEqual(g.map((x) => x.rel), ["q", "y", "x", "z"]);
+  assert.deepEqual(g[2].items.map((t) => t.id), ["mid", "old", "none"]);
+  assert.deepEqual(A.groupSessions([T("a", "idle", "x"), T("b", "idle", "x")])[0].items.map((t) => t.id), ["a", "b"]);
+});

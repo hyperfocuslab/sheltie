@@ -1,6 +1,6 @@
 /* 시안용 가짜 데이터. 모양은 server/sheltie.py 의 API 응답 그대로다.
    GET /api/terminals → {terminals:[{id,name,cwd,cwd_rel,agent_kind,state,status:{state},title,preview,caps,branch,blocked_since}]}
-   GET /api/terminals/<id>/transcript → {session_id, turns:[{role, parts:[{kind:text|tool, ...}]}], truncated, context:{used,size,agent}}
+   GET /api/terminals/<id>/transcript → {session_id, turns:[{role, parts:[{kind:text|tool, ...}]}], truncated, context:{used,size,agent}, status:{model,model_label,cache_hit,cache_hit_avg,permission_mode,effort}|null}
    GET /api/terminals/<id>/prompt → {prompt:{id,kind:approval|question,title,question,body,options}}
    GET /api/usage → {subscriptions:[{provider,name,plan,windows:[{kind:session|week,scope,used_percent,resets_at}],as_of,error}]}
    시안에서만 쓰는 필드: age_s(상태가 바뀐 지 몇 초, 구현 때는 blocked_since·status_ms 로 계산), unseen(안 본 새 답: 구현 때는 화면이 마지막으로 본 턴 수와 비교). */
@@ -81,14 +81,14 @@
   ].join("\n");
 
   const transcripts = {
-    h3c: { session_id: "6a1c…", truncated: false, context: { used: 428000, size: 1000000, agent: "claude" }, turns: [
+    h3c: { session_id: "6a1c…", truncated: false, context: { used: 428000, size: 1000000, agent: "claude" }, status: { model: "claude-opus-5-5", model_label: "Opus 5.5", cache_hit: 99, cache_hit_avg: 98, permission_mode: "bypassPermissions", effort: "medium" }, turns: [
       U("이전 세션 확인해줘. 어디까지 했지?"),
       A(tool("Bash", "git log --oneline -8"), tool("Read", "docs/plans/acp-direct.md"),
         text("마지막 세션은 어제 저녁이다. Sheltie 쪽 작업이었고 계획 파일 기준으로 1단계(구독 한도 한 화면)까지 끝났다.\n\n- 서버 `/api/usage`에 `subscriptions` 추가, 아이폰에서 Claude·Antigravity 확인\n- Android는 빌드·단위 테스트까지, 폰이 접혀 있어 화면 확인이 남음\n- 2단계(맥락 크기)는 서버·iOS·Android가 병렬로 진행 중이었다")),
       U("그럼 3단계 조사한 거 있었지? 결과만 알려줘"),
       A(text("있다. Claude Code는 `@agentclientprotocol/claude-agent-acp`(Apache-2.0, 구독 로그인), Codex는 `@agentclientprotocol/codex-acp`다. 두 CLI 자체에는 ACP 모드가 없어서 어댑터를 거친다.\n\n세션 id가 jsonl id와 같은지는 실제로 돌려 봐야 한다.")),
     ] },
-    h1a: { session_id: "b27d…", truncated: false, context: { used: 160000, size: 200000, agent: "claude" }, turns: [
+    h1a: { session_id: "b27d…", truncated: false, context: { used: 214000, size: 200000, agent: "claude" }, status: { model: "claude-sonnet-5-5", model_label: "Sonnet 5.5", cache_hit: 87, cache_hit_avg: 91, permission_mode: "default", effort: null }, turns: [
       U("상단바 메뉴 숨기기. 스크롤 내리면 접히고 올리면 다시 나오게"),
       A(tool("Read", "src/components/TopBar.tsx"), tool("Edit", "src/components/TopBar.tsx"),
         text("`TopBar`에 스크롤 방향 훅을 붙였다. 내리면 `translateY(-100%)`, 올리면 원위치다. 이제 테스트를 돌려서 기존 레이아웃 테스트가 깨지지 않는지 본다.")),
@@ -101,7 +101,7 @@
       U("HFL 스튜디오에 I2I, I2V 버튼 추가해줘"),
       A(text("버튼은 컷 상세 화면 오른쪽에 둘 계획이다. 먼저 하나만 물어볼게.")),
     ] },
-    h5e: { session_id: "cdx-3", truncated: false, context: { used: 38000, size: 272000, agent: "codex" }, turns: [
+    h5e: { session_id: "cdx-3", truncated: false, context: { used: 38000, size: 272000, agent: "codex" }, status: { model: "gpt-6-sol", model_label: "gpt-6-sol", cache_hit: 75, cache_hit_avg: 50, permission_mode: "on-request", effort: "high" }, turns: [
       U("7950 프로젝트 작업실 상태 확인"),
       A(text("작업실 폴더 4개 중 3개가 최신이고, `taste-feed`는 어제 이후 변경이 없다.")),
     ] },

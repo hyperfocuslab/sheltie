@@ -162,9 +162,13 @@ svg { display: block; flex: none; }
 .m-title h1 { margin: 0; font-size: var(--fs-title); font-weight: var(--fw-semibold); color: var(--strong); line-height: 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub { font-size: var(--fs-meta); color: var(--dim); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub .sep { margin: 0 var(--s1); }
-.ctx { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s5) var(--s3); color: var(--dim); font-size: var(--fs-meta); }
+.ctx { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); row-gap: var(--s1); padding: 0 var(--s5) var(--s3); color: var(--dim); font-size: var(--fs-meta); }
 .ctx .bar { width: 160px; margin: 0; flex: none; }
 .ctx b { font-weight: var(--fw-medium); color: var(--text); font-variant-numeric: tabular-nums; }
+.ctx-pct { font-variant-numeric: tabular-nums; }
+.ctx .over, .ctx .over b { color: var(--danger); }
+.ctx-st { min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.ctx-st .sep { margin: 0 var(--s1); }
 .scroll { flex: 1; overflow-y: auto; min-height: 0; border-top: var(--hair) solid var(--line); }
 .col { max-width: var(--col); margin: 0 auto; padding: var(--s5) var(--s5) var(--s4); }
 .turn { margin-bottom: var(--s5); }
@@ -289,6 +293,7 @@ textarea.field { resize: none; overflow: hidden; min-height: 120px; line-height:
   .m-head { padding: var(--s3) var(--s4); }
   .ctx { padding: 0 var(--s4) var(--s3); }
   .ctx .bar { width: 96px; }
+  .ctx-st { flex-basis: 100%; }
   .col { padding: var(--s4); }
   .dock { padding: 0 var(--s3) var(--s3); }
   .u > div { max-width: 88%; }

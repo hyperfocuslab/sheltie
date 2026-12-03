@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.31"
+SERVER_VERSION = "1.0.33"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -5452,6 +5452,161 @@ def codex_context(path):
     return None
 
 
+# ---------------------------------------------------------------- 상태 줄(모델·캐시 적중·권한 모드·노력)
+
+_CLAUDE_MODEL_RE = re.compile(r"^claude-(?:(\d+)(?:-(\d+))?-)?(opus|sonnet|haiku|fable)(?:-(\d{1,2})(?:-(\d{1,2}))?)?"
+                              r"(?:-\d{8})?(?:\[1m\])?$", re.I)
+
+
+def model_label(model):
+    """표시용 모델 이름: claude-opus-5-5 → "Opus 5.5", claude-3-5-sonnet-20241022 → "Sonnet 3.5". 모르는 이름은 그대로."""
+    if not isinstance(model, str) or not model.strip() or model.startswith("<"):
+        return None
+    m = _CLAUDE_MODEL_RE.match(model.strip())
+    if not m:
+        return model.strip()[:40]
+    old_major, old_minor, fam, major, minor = m.groups()
+    major, minor = (major, minor) if major else (old_major, old_minor)
+    ver = major + ("." + minor if minor else "") if major else ""
+    return (fam.capitalize() + (" " + ver if ver else ""))
+
+
+def _pct(part, whole):
+    return round(part * 100 / whole) if whole > 0 else None
+
+
+def _short_str(v, n=64):
+    return v if isinstance(v, str) and 0 < len(v) <= n else None
+
+
+# 세션 평균 캐시 적중과 마지막 권한 모드: 파일마다 읽은 끝 위치와 합계를 두고 늘어난 부분만 더 읽는다(권한 모드는
+# 세션 첫 줄에만 있기도 해서 끝부분만으로는 못 찾는다). {경로: {"ino", "pos", "keys", "read", "total", "mode"}}
+_CLAUDE_SCAN = {}
+_CLAUDE_SCAN_MAX = 64
+_CLAUDE_SCAN_LOCK = threading.Lock()
+
+
+def _claude_scan_lines(c, f):
+    while True:
+        ln = f.readline()
+        if not ln:
+            return
+        if not ln.endswith(b"\n"):
+            try:
+                json.loads(ln.decode("utf-8", "replace"))
+            except ValueError:
+                return  # 쓰다 만 줄
+        c["pos"] += len(ln)
+        if b'"permissionMode"' in ln:
+            try:
+                d = json.loads(ln.decode("utf-8", "replace"))
+            except ValueError:
+                d = None
+            if isinstance(d, dict) and _short_str(d.get("permissionMode")):
+                c["mode"] = d["permissionMode"]
+        rec = _usage_parse_line(ln)
+        if rec is None:
+            continue
+        key, _ts, _m, inp, _out, cr, cw = rec
+        if key is not None:
+            if key in c["keys"]:
+                continue  # 한 응답이 여러 줄로 나뉘어 같은 usage가 되풀이된다
+            c["keys"].add(key)
+        c["read"] += cr
+        c["total"] += inp + cr + cw
+
+
+def claude_scan(path):
+    """Claude jsonl 전체 -> (캐시 적중 평균 % 또는 None, 마지막 permissionMode 또는 None).
+    평균은 assistant usage 합의 cache_read/(input+cache_read+cache_creation)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    with _CLAUDE_SCAN_LOCK:
+        c = _CLAUDE_SCAN.get(path)
+        if c is None or c["ino"] != st.st_ino or st.st_size < c["pos"]:
+            c = {"ino": st.st_ino, "pos": 0, "keys": set(), "read": 0, "total": 0, "mode": None}
+        if st.st_size > c["pos"]:
+            try:
+                with open(path, "rb") as f:
+                    f.seek(c["pos"])
+                    _claude_scan_lines(c, f)
+            except OSError:
+                return None, None
+        _CLAUDE_SCAN.pop(path, None)
+        _CLAUDE_SCAN[path] = c
+        while len(_CLAUDE_SCAN) > _CLAUDE_SCAN_MAX:
+            _CLAUDE_SCAN.pop(next(iter(_CLAUDE_SCAN)))
+        return _pct(c["read"], c["total"]), c["mode"]
+
+
+def claude_status(path):
+    """Claude jsonl -> {model, model_label, cache_hit, cache_hit_avg, permission_mode, effort} (모르는 값은 None) 또는 None.
+    모델·노력·캐시는 끝부분의 마지막 assistant 응답, 평균·권한 모드(permissionMode가 있는 마지막 줄)는 파일 전체."""
+    model = effort = hit = None
+    for line in reversed(_context_tail_lines(path)):
+        if '"assistant"' not in line or '"usage"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        msg = d.get("message") if isinstance(d, dict) else None
+        if d.get("type") != "assistant" or not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict) \
+                or not model_label(msg.get("model")):
+            continue
+        model = msg["model"][:128]
+        effort = _short_str(d.get("effort"), 16)
+        u = msg["usage"]
+        cr = _usage_int(u.get("cache_read_input_tokens"))
+        hit = _pct(cr, _usage_int(u.get("input_tokens")) + cr + _usage_int(u.get("cache_creation_input_tokens")))
+        break
+    avg, mode = claude_scan(path)
+    if model is None and mode is None:
+        return None
+    return {"model": model, "model_label": model_label(model), "cache_hit": hit, "cache_hit_avg": avg,
+            "permission_mode": mode, "effort": effort}
+
+
+def codex_status(path):
+    """Codex rollout -> 상태 dict 또는 None. 모델·노력·승인 정책은 마지막 turn_context, 캐시는 마지막 token_count
+    (input_tokens에 cached_input_tokens가 들어 있다). approval never + danger-full-access는 bypassPermissions로 낸다."""
+    tc = info = None
+    for line in reversed(_context_tail_lines(path)):
+        if tc is None and '"turn_context"' in line or info is None and '"token_count"' in line:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            p = d.get("payload") if isinstance(d, dict) else None
+            if not isinstance(p, dict):
+                continue
+            if tc is None and d.get("type") == "turn_context":
+                tc = p
+            elif info is None and p.get("type") == "token_count" and isinstance(p.get("info"), dict):
+                info = p["info"]
+        if tc is not None and info is not None:
+            break
+    if tc is None and info is None:
+        return None
+    tc = tc or {}
+    model = _short_str(tc.get("model"), 128)
+    mode = _short_str(tc.get("approval_policy"))
+    sb = tc.get("sandbox_policy")
+    if mode == "never" and isinstance(sb, dict) and sb.get("type") == "danger-full-access":
+        mode = "bypassPermissions"
+
+    def hit(u):
+        if not isinstance(u, dict):
+            return None
+        return _pct(_usage_int(u.get("cached_input_tokens")), _usage_int(u.get("input_tokens")))
+    info = info or {}
+    return {"model": model, "model_label": model_label(model), "cache_hit": hit(info.get("last_token_usage")),
+            "cache_hit_avg": hit(info.get("total_token_usage")), "permission_mode": mode,
+            "effort": _short_str(tc.get("effort"), 16)}
+
+
 def codex_turn_error(path):
     """Codex rollout의 마지막 턴 끝(task_complete)에 오류가 있으면 그 문구(모델 미지원·사용 한도 등), 없으면 None."""
     for line in reversed(_context_tail_lines(path)):
@@ -9082,6 +9237,7 @@ class AcpConn:
         self.tid = None
         self.sid = None
         self.usage = None  # 마지막 usage_update {used, size}
+        self.mode = None   # 지금 권한 모드 id(session/new의 currentModeId·set_mode·current_mode_update)
         self.closed = threading.Event()
         self._wlock = threading.Lock()
         self._plock = threading.Lock()
@@ -9178,8 +9334,13 @@ class AcpConn:
         self.close()
 
     def _on_update(self, params):
-        """session/update 알림 중 usage_update(used·size)만 최신값으로 둔다."""
+        """session/update 알림 중 usage_update(used·size)와 current_mode_update(권한 모드)만 최신값으로 둔다."""
         u = params.get("update") if isinstance(params, dict) else None
+        if isinstance(u, dict) and u.get("sessionUpdate") == "current_mode_update":
+            m = u.get("currentModeId")
+            if isinstance(m, str) and 0 < len(m) <= 64:
+                self.mode = m
+            return
         if not isinstance(u, dict) or u.get("sessionUpdate") != "usage_update":
             return
         used, size = u.get("used"), u.get("size")
@@ -9338,6 +9499,14 @@ class AcpManager:
         u = getattr(conn, "usage", None) if conn is not None else None
         return {"used": u["used"], "size": u["size"], "agent": agent} if u else None
 
+    def mode(self, tid):
+        """살아 있는 연결의 권한 모드 id 또는 None."""
+        with self.lock:
+            s = self.sessions.get(tid)
+            conn = s.get("conn") if s else None
+        m = getattr(conn, "mode", None) if conn is not None else None
+        return m if isinstance(m, str) else None
+
     def title(self, tid):
         """첫 글로 정한 세션 제목 또는 None."""
         with self.lock:
@@ -9463,6 +9632,9 @@ class AcpManager:
         if to:
             conn.request("session/set_mode", {"sessionId": sid, "modeId": to}, timeout=AGY_ACP_INIT_SEC)
             log.info("acp 권한 모드 %s → %s (%s)", cur, to, agent)
+        mode = to or cur
+        if isinstance(mode, str) and 0 < len(mode) <= 64:
+            conn.mode = mode
 
     def _register(self, tid, agent, sid, cwd, conn):
         conn.tid, conn.sid = tid, sid
@@ -11532,7 +11704,29 @@ class App:
     def api_transcript(self, tid, limit):
         out, agent, path = self._transcript(tid, limit)
         out["context"] = self._context(tid, agent, path)
+        out["status"] = self._status(tid, agent, path)
         return out
+
+    def _status(self, tid, agent, path):
+        """상태 줄 {model, model_label, cache_hit, cache_hit_avg, permission_mode, effort} 또는 None.
+        ACP 세션의 권한 모드는 연결이 아는 값이 기록보다 맞다. 읽기 실패가 대화 응답을 깨지 않는다."""
+        try:
+            if agent not in ("agy", "claude", "codex"):
+                return None
+            st = None
+            if path and agent == "claude":
+                st = claude_status(path)
+            elif path and agent == "codex":
+                st = codex_status(path)
+            live = self.acp.mode(tid)
+            if live:
+                st = st or {"model": None, "model_label": None, "cache_hit": None, "cache_hit_avg": None,
+                            "permission_mode": None, "effort": None}
+                st["permission_mode"] = live
+            return st
+        except Exception:  # noqa: BLE001
+            log.debug("상태 줄 읽기 실패 %s", tid, exc_info=True)
+            return None
 
     def _context(self, tid, agent, path):
         """맥락 크기 {used,size,agent} 또는 None. 읽기 실패가 대화 응답을 깨지 않는다."""

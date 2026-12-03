@@ -117,18 +117,23 @@
     };
   }
   const RANK = { blocked: 0, working: 1 };
-  /** 폴더별 묶음. 요청 대기가 있는 폴더가 위, 묶음 안에서도 대기 → 진행 → 나머지(같은 등급은 서버 순서). */
+  /** 폴더별 묶음. 요청 대기가 있는 폴더가 위, 나머지 폴더는 가장 최근에 움직인 세션 순. 묶음 안은 대기 → 진행 → 나머지,
+   *  같은 등급은 최근 활동(status_ms) 순, 시각이 없으면 뒤로(서로는 서버 순서). */
   function groupSessions(list) {
     const groups = [];
-    list.forEach((t) => {
+    list.forEach((t, i) => {
       let g = groups.find((x) => x.rel === t.cwd_rel);
-      if (!g) groups.push((g = { rel: t.cwd_rel, items: [] }));
-      g.items.push(t);
+      if (!g) groups.push((g = { rel: t.cwd_rel, items: [], order: i }));
+      g.items.push([t, i]);
     });
     const rank = (t) => (t.state in RANK ? RANK[t.state] : 2);
-    groups.forEach((g) => { g.items = g.items.map((t, i) => [t, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0]); });
-    const best = (g) => Math.min(...g.items.map(rank));
-    return groups.map((g, i) => [g, i]).sort((a, b) => (best(a[0]) === 0 ? 0 : 1) - (best(b[0]) === 0 ? 0 : 1) || a[1] - b[1]).map((x) => x[0]);
+    const when = (t) => (typeof t.status_ms === "number" && isFinite(t.status_ms) ? t.status_ms : -Infinity);
+    const byRecent = (a, b) => (when(b) > when(a) ? 1 : when(b) < when(a) ? -1 : 0);
+    groups.forEach((g) => { g.items = g.items.sort((a, b) => rank(a[0]) - rank(b[0]) || byRecent(a[0], b[0]) || a[1] - b[1]).map((x) => x[0]); });
+    const blocked = (g) => (g.items.some((t) => rank(t) === 0) ? 0 : 1);
+    const latest = (g) => ({ status_ms: Math.max(...g.items.map(when)) });
+    return groups.sort((a, b) => blocked(a) - blocked(b) || byRecent(latest(a), latest(b)) || a.order - b.order)
+      .map((g) => ({ rel: g.rel, items: g.items }));
   }
   /** 새 답 점: 상태가 done 이고 이 화면이 그 시각을 아직 안 봤을 때. */
   function isUnseen(t, seen) { return t.state === "done" && seen[t.id] !== t.status_ms; }
@@ -154,7 +159,30 @@
     };
   }
 
-  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isUnseen, makePoller, TOKEN_KEY };
+  // 대화 화면 상태 줄. 서버 transcript 응답의 status {model_label, cache_hit, cache_hit_avg, permission_mode, effort}
+  // (값이 없으면 null, 옛 서버는 status 자체가 없다) → 보여 줄 짧은 조각 배열. 모르는 모드·노력 id는 내부 값이라 뺀다.
+  const PERMISSION_MODES = {
+    default: "매번 묻기", acceptEdits: "편집만 자동", plan: "계획 전용", bypassPermissions: "권한 무시",
+    dontAsk: "목록만 허용", auto: "자동 판단",
+    "on-request": "상황별 묻기", untrusted: "안전만 자동", "on-failure": "실패 때 묻기", never: "격리 자동",
+    "read-only": "읽기 전용", agent: "제한 자동", "agent-full-access": "권한 무시",
+  };
+  const EFFORTS = { minimal: "최소", low: "낮음", medium: "중간", high: "높음", xhigh: "최상", max: "최대" };
+  const has = (o, k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(o, k);
+  const isPct = (n) => typeof n === "number" && isFinite(n) && n >= 0 && n <= 100;
+  function statusParts(st) {
+    if (!st || typeof st !== "object") return [];
+    const out = [];
+    if (typeof st.model_label === "string" && st.model_label) out.push(st.model_label);
+    if (has(EFFORTS, st.effort)) out.push("노력 " + EFFORTS[st.effort]);
+    const hit = isPct(st.cache_hit) ? Math.round(st.cache_hit) : null, avg = isPct(st.cache_hit_avg) ? Math.round(st.cache_hit_avg) : null;
+    if (hit != null) out.push(`캐시 ${hit}%` + (avg != null && avg !== hit ? ` (평균 ${avg}%)` : ""));
+    else if (avg != null) out.push(`캐시 평균 ${avg}%`);
+    if (has(PERMISSION_MODES, st.permission_mode)) out.push(PERMISSION_MODES[st.permission_mode]);
+    return out;
+  }
+
+  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isUnseen, makePoller, TOKEN_KEY, statusParts, PERMISSION_MODES };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SheltieApi = api;
 })(typeof window !== "undefined" ? window : globalThis);

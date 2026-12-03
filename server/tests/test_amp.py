@@ -467,7 +467,7 @@ class AmpTranscriptTests(unittest.TestCase):
         # amp 실행 파일이 없으면 빈 목록
         hr._preview_by_pid.clear()
         hr.amp_executable = lambda home: None
-        self.assertEqual(app.api_transcript("a1", 50), {"session_id": THREAD, "turns": [], "truncated": False, "context": None})
+        self.assertEqual(app.api_transcript("a1", 50), {"session_id": THREAD, "turns": [], "truncated": False, "context": None, "status": None})
 
 
 if __name__ == "__main__":

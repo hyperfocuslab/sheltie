@@ -175,7 +175,10 @@
 
     html += `<div class="m-head"><button class="back" data-act="back" aria-label="목록">${I.back}</button>${mark(t.agent_kind)}
       <div class="m-title"><h1>${esc(t.title)}</h1><div class="m-sub"><span class="st-${st.cls}">${st.label}</span><span class="sep">·</span>${esc(AGENT_NAME[t.agent_kind] || t.agent_kind)}<span class="sep">·</span>${t.cwd_rel == null ? "기타" : esc(folderLabel(t.cwd_rel))}${t.branch ? `<span class="sep">·</span>${esc(t.branch)}` : ""}</div></div></div>`;
-    html += c ? `<div class="ctx"><span>맥락 <b>${fmtK(c.used)} / ${fmtK(c.size)}</b></span><div class="bar ${level(cp)}" role="meter" aria-valuenow="${cp}" aria-valuemin="0" aria-valuemax="100" aria-label="맥락 사용량"><i data-w="${Math.min(cp, 100)}"></i></div><span>${cp}%</span></div>` : '<div class="ctx"></div>';
+    const sp = A.statusParts(tr.status);
+    const stLine = sp.length ? `<span class="ctx-st">${sp.map(esc).join('<span class="sep">·</span>')}</span>` : "";
+    const over = cp > 100 ? " over" : "";
+    html += c ? `<div class="ctx"><span class="ctx-use${over}">맥락 <b>${fmtK(c.used)} / ${fmtK(c.size)}</b></span><div class="bar ${level(cp)}" role="meter" aria-valuenow="${cp}" aria-valuemin="0" aria-valuemax="100" aria-label="맥락 사용량"><i data-w="${Math.min(cp, 100)}"></i></div><span class="ctx-pct${over}">${cp}%</span>${stLine}</div>` : `<div class="ctx">${stLine}</div>`;
 
     html += '<div class="scroll" id="scroll"><div class="col">';
     if (!tr.loaded) html += `<div aria-busy="true">${skel([40, 90, 75])}</div>`;
@@ -378,7 +381,7 @@
     if (force || !lastTr[id] || nowMs() - lastTr[id] >= 4000) {
       lastTr[id] = nowMs();
       jobs.push(client.transcript(id, S.limits[id] || 50).then((r) => {
-        S.transcripts[id] = { turns: r.turns || [], truncated: !!r.truncated, context: r.context || null, loaded: true };
+        S.transcripts[id] = { turns: r.turns || [], truncated: !!r.truncated, context: r.context || null, status: r.status || null, loaded: true };
       }).catch((e) => { if (e && e.status === 404) delete S.transcripts[id]; }));
     }
     await Promise.all(jobs);
