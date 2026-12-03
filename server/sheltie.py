@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.42"
+SERVER_VERSION = "1.0.43"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -10074,7 +10074,7 @@ class AcpManager:
         ctx = v.get("context")
         kc = v.get("api_key_keychain")
         lease = v.get("lease") if isinstance(v.get("lease"), dict) else {}
-        out = {"model": model.strip(), "base_url": url(v.get("base_url")),
+        out = {"model": model.strip(), "base_url": url(v.get("base_url")), "models": self._local_extra(v, model.strip()),
                "context": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None,
                "keychain": ((kc["service"], kc["account"]) if isinstance(kc, dict)
                             and all(isinstance(kc.get(k), str) and kc[k] for k in ("service", "account")) else None),
@@ -10082,6 +10082,29 @@ class AcpManager:
                "lease_mode": lease.get("mode") if isinstance(lease.get("mode"), str) and lease["mode"] else "llm"}
         if not out["base_url"] and not out["lease_url"]:
             return None
+        return out
+
+    @staticmethod
+    def _local_extra(v, default):
+        """local_model.models: 기본 모델 말고 고를 수 있는 모델 [{model, name, context}]. 항목은 문자열 또는
+        {"model","name"?,"context"?}. 잘못된 항목·중복·기본 모델은 버리고 8개까지."""
+        raw = v.get("models")
+        out, seen = [], {default}
+        for it in (raw if isinstance(raw, list) else []):
+            d = {"model": it} if isinstance(it, str) else it
+            if not isinstance(d, dict):
+                continue
+            m = d.get("model")
+            if not isinstance(m, str) or not m.strip() or len(m) > 200 or m.strip() in seen:
+                continue
+            m = m.strip()
+            name, ctx = d.get("name"), d.get("context")
+            seen.add(m)
+            out.append({"model": m,
+                        "name": name.strip() if isinstance(name, str) and name.strip() and len(name) <= 200 else m,
+                        "context": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None})
+            if len(out) >= 8:
+                break
         return out
 
     def local_key(self, lc):
@@ -10119,11 +10142,16 @@ class AcpManager:
         if not exe:
             raise ApiError(400, "not_installed")
         model = lc["model"]
+        def entry(name, ctx):
+            return {"name": name, "limit": {"context": ctx or lc["context"] or LOCAL_CONTEXT_DEFAULT,
+                                            "output": LOCAL_OUTPUT_TOKENS}}
+        models = {model: entry(model, None)}
+        for x in lc["models"]:
+            models[x["model"]] = entry(x["name"], x["context"])
         conf = {"provider": {LOCAL_PROVIDER: {
                     "npm": "@ai-sdk/openai-compatible", "name": "Local",
                     "options": {"baseURL": url, "apiKey": self.local_key(lc) or "local"},
-                    "models": {model: {"name": model, "limit": {"context": lc["context"] or LOCAL_CONTEXT_DEFAULT,
-                                                                 "output": LOCAL_OUTPUT_TOKENS}}}}},
+                    "models": models}},
                 "model": "%s/%s" % (LOCAL_PROVIDER, model), "permission": dict(OPENCODE_ASK_PERMISSION)}
         dirs = agent_search_dirs(self.app.home, cat.path_env, cat.extra_dirs)
         env = acp_child_env(ACP_AGENTS[ACP_LOCAL_AGENT], None, find_executable("node", dirs))

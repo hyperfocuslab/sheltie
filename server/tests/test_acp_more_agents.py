@@ -182,6 +182,37 @@ class FlowTests(MoreBase):
         self.assertEqual(json.loads(raw)["sessions"][self.tid]["agent"], "opencode-local")
 
 
+class LocalModelsTests(MoreBase):
+    """local_model.models: 기본 모델 말고 고를 수 있는 모델을 OpenCode 제공자 models에 같이 넣는다."""
+
+    def test_launch_lists_default_and_extra_models(self):
+        self.local_cfg(models=[{"model": "inkling-2-mini", "name": "Inkling 2 Mini", "context": 131072}, "plain"])
+        self.use("opencode-local")
+        self.go("opencode-local", "안녕")
+        self.fin()
+        conf = json.loads(self.entries(event="start")[0]["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(conf["model"], "sheltie-local/qwen3.8-flash")
+        m = conf["provider"]["sheltie-local"]["models"]
+        self.assertEqual(list(m), ["qwen3.8-flash", "inkling-2-mini", "plain"])
+        self.assertEqual(m["inkling-2-mini"], {"name": "Inkling 2 Mini", "limit": {"context": 131072, "output": 8192}})
+        self.assertEqual(m["plain"], {"name": "plain", "limit": {"context": 32768, "output": 8192}})
+
+    def test_cfg_sanitizes_models(self):
+        many = ["m%d" % i for i in range(12)]
+        cases = [
+            (None, []), ("x", []), ([], []),
+            (["qwen3.8-flash", "a", "a", "", "  ", 5, None, ["z"], {"name": "n"}, {"model": 3}, "x" * 201], [
+                {"model": "a", "name": "a", "context": None}]),
+            ([{"model": "b", "name": 7, "context": True}, {"model": "c", "context": -1}], [
+                {"model": "b", "name": "b", "context": None}, {"model": "c", "name": "c", "context": None}]),
+        ]
+        for raw, want in cases:
+            self.local_cfg(models=raw)
+            self.assertEqual(self.app.acp.local_cfg()["models"], want, raw)
+        self.local_cfg(models=many)
+        self.assertEqual([x["model"] for x in self.app.acp.local_cfg()["models"]], many[:8])
+
+
 class GuardTests(MoreBase):
     def refused(self, agent):
         code, res = self.req("POST", "/api/agents", {"agent": agent, "path": "proj", "prompt": "안녕"})
