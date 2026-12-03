@@ -38,6 +38,20 @@ test("이후 401이면 저장된 토큰을 지우고 콜백을 부른다", async
   assert.equal(called, 1);
 });
 
+test("첨부 사진은 Bearer 헤더로 받고 토큰은 URL에 없다", async () => {
+  const calls = [];
+  const f = async (url, init) => { calls.push({ url, init }); return { status: 200, ok: true, blob: async () => "BLOB" }; };
+  const st = { getItem: () => "tok", setItem() {}, removeItem() {} };
+  const c = A.createClient({ fetch: f, storage: st });
+  assert.equal(await c.attachment("h1", "img:ab/c"), "BLOB");
+  const last = calls[calls.length - 1];
+  assert.equal(last.url, "/api/terminals/h1/attachment?ref=img%3Aab%2Fc");
+  assert.equal(last.init.headers.Authorization, "Bearer tok");
+  assert.ok(!last.url.includes("tok"));
+  const bad = A.createClient({ fetch: async () => ({ status: 404, ok: false }), storage: st });
+  await assert.rejects(() => bad.attachment("h1", "x"), (e) => e.status === 404);
+});
+
 test("요청 모양: 한도·대화·카드 답·새 세션", async () => {
   const f = fakeFetch(() => ({ status: 200, body: {} }));
   const c = A.createClient({ fetch: f, storage: mem() });
@@ -56,12 +70,12 @@ test("오류 코드는 폰 앱과 같은 뜻의 한국어로", async () => {
   const text = async (status, error) => { try { await mk(status, error).createAgent("agy", "", ""); } catch (e) { return A.errorText(e); } };
   assert.match(await text(400, "installing"), /설치하는 중/);
   assert.match(await text(400, "prompt_required"), /첫 지시/);
-  assert.match(await text(502, "acp_failed"), /시작하지 못했어요/);
-  assert.match(await text(400, "not_installed"), /설치돼 있지 않아요/);
+  assert.match(await text(502, "acp_failed"), /시작하지 못했습니다/);
+  assert.match(await text(400, "not_installed"), /설치돼 있지 않습니다/);
   assert.equal(await text(500, "internal"), "서버 오류");
-  assert.equal(await text(409, "hc_refused"), "처리하지 못했어요.");
+  assert.equal(await text(409, "hc_refused"), "처리하지 못했습니다.");
   const down = A.createClient({ fetch: async () => { throw new TypeError("x"); }, storage: mem() });
-  await assert.rejects(() => down.terminals(), (e) => e.network && A.errorText(e) === "연결에 실패했어요.");
+  await assert.rejects(() => down.terminals(), (e) => e.network && A.errorText(e) === "연결에 실패했습니다.");
 });
 
 test("목록: 요청 대기 폴더가 위, 새 답은 안 본 done 만", () => {

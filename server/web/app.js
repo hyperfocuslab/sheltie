@@ -1,5 +1,5 @@
 /* Sheltie 웹 화면. 상태 객체 S 하나를 그리고, api.js 가 서버(/api/…)로 S 를 채운다.
-   서버·에이전트가 준 글은 esc()를 거쳐서만 html 에 들어간다(마크다운은 md()의 최소 변환). 토큰은 api.js 가 localStorage 와 Authorization 헤더로만 다룬다. */
+   서버·에이전트가 준 글은 esc()를 거쳐서만 html 에 들어간다(마크다운은 md.js 의 최소 변환). 토큰은 api.js 가 localStorage 와 Authorization 헤더로만 다룬다. */
 (function () {
   "use strict";
   const A = window.SheltieApi;
@@ -28,6 +28,7 @@
 
   // ───────── 조각 ─────────
   const I = {
+    x: '<svg class="ico" viewBox="0 0 16 16"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>',
     caret: '<svg class="ico" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg>',
     caretR: '<svg class="ico" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>',
     plus: '<svg class="ico" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>',
@@ -40,34 +41,7 @@
     if (kind === "agy") return '<img class="mark" src="marks/agent-agy.png" alt="Antigravity">';
     return '<span class="mark mask" data-m="marks/agent-codex.svg" role="img" aria-label="Codex"></span>';
   }
-  function inline(s) {
-    return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  }
-  function md(src) {
-    const lines = String(src).split("\n"), out = [];
-    let i = 0;
-    while (i < lines.length) {
-      const l = lines[i];
-      if (l.startsWith("```")) {
-        const lang = l.slice(3).trim(), buf = [];
-        i++;
-        while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
-        i++;
-        out.push(`<pre>${lang ? `<span class="lang">${esc(lang)}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
-      } else if (/^- /.test(l)) {
-        const items = [];
-        while (i < lines.length && /^- /.test(lines[i])) items.push(`<li>${inline(lines[i++].slice(2))}</li>`);
-        out.push(`<ul>${items.join("")}</ul>`);
-      } else if (l.trim() === "") {
-        i++;
-      } else {
-        const buf = [];
-        while (i < lines.length && lines[i].trim() !== "" && !lines[i].startsWith("```") && !/^- /.test(lines[i])) buf.push(lines[i++]);
-        out.push(`<p>${inline(buf.join(" "))}</p>`);
-      }
-    }
-    return out.join("");
-  }
+  const md = window.SheltieMd.md; // md.js
 
 
   // ───────── 화면에 그릴 때 쓰는 보조 ─────────
@@ -209,8 +183,11 @@
     html += tr.turns.map((turn) => {
       const parts = turn.parts || [];
       if (turn.role === "user") {
-        const txt = parts.filter((p) => p.kind === "text").map((p) => p.text).join("\n");
-        return txt ? `<div class="turn u"><div>${esc(txt)}</div></div>` : "";
+        const imgs = parts.filter((p) => p.kind === "file" && p.media === "image");
+        let txt = parts.filter((p) => p.kind === "text").map((p) => p.text).join("\n");
+        if (imgs.length) txt = txt.replace(/\[Image #\d+\]/g, "").trim();
+        const thumbs = imgs.map((p) => `<button class="thumb" data-act="zoom" data-ref="${esc(p.ref)}" aria-label="사진 확대"><img alt="${esc(p.name)}" data-ref="${esc(p.ref)}"></button>`).join("");
+        return txt || thumbs ? `<div class="turn u"><div>${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}${txt ? esc(txt) : ""}</div></div>` : "";
       }
       const inner = parts.map((p) =>
         p.kind === "tool" ? `<div class="tool">${I.caretR}<b>${esc(p.name)}</b><code>${esc(p.summary)}</code></div>` :
@@ -228,6 +205,7 @@
       <button class="send" data-act="send" aria-label="보내기" disabled>${I.up}</button></div>
       ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div></div>`;
     const changed = swap(el, html, keepForm);
+    hydrateImages(t.id);
     const ta = $("#msg");
     if (ta) {
       if (changed && !keepForm) ta.value = S.drafts[t.id] || "";
@@ -235,6 +213,32 @@
       const sb = $(".send");
       if (sb) sb.disabled = !ta.value.trim() || !canSend || !!S.busy;
     }
+  }
+
+  // 사진: Bearer fetch → blob URL. 세션·ref별로 한 번만 받고 다시 그려도 재사용한다.
+  const imgCache = new Map();
+  function hydrateImages(id) {
+    document.querySelectorAll("#scroll img[data-ref]").forEach((img) => {
+      const ref = img.dataset.ref, key = id + "\n" + ref;
+      let e = imgCache.get(key);
+      if (!e) {
+        e = { url: null, failed: false };
+        imgCache.set(key, e);
+        client.attachment(id, ref).then((b) => { e.url = URL.createObjectURL(b); }).catch(() => { e.failed = true; }).then(() => { if (S.selected === id) hydrateImages(id); });
+      }
+      if (e.url && img.getAttribute("src") !== e.url) img.src = e.url;
+      else if (e.failed) img.closest(".thumb").classList.add("bad");
+    });
+  }
+  function closeZoom() { const z = document.getElementById("zoom"); if (z) z.remove(); }
+  function openZoom(src) {
+    closeZoom();
+    const z = document.createElement("div");
+    z.id = "zoom"; z.className = "zoom"; z.setAttribute("role", "dialog"); z.setAttribute("aria-modal", "true"); z.setAttribute("aria-label", "사진 보기");
+    z.innerHTML = `<img alt=""><button class="zoom-x" data-act="unzoom" aria-label="닫기">${I.x}</button>`;
+    z.querySelector("img").src = src;
+    document.body.appendChild(z);
+    z.querySelector("button").focus();
   }
 
   function cardHtml(p, t) {
@@ -484,9 +488,12 @@
   }
 
   document.addEventListener("click", (e) => {
+    const zm = document.getElementById("zoom");
+    if (zm && e.target.tagName !== "IMG") { closeZoom(); return; }
     const b = e.target.closest("[data-act]");
     if (!b || !S || b.disabled) return;
     const act0 = b.dataset.act;
+    if (act0 === "zoom") { const im = b.querySelector("img"); if (im && im.src.startsWith("blob:")) openZoom(im.src); return; }
     if (act0 === "select") {
       S.selected = b.dataset.id; S.creating = false; S.view = "chat"; S.notice = null; S.cardError = null;
       const t = selected(); if (t && t.state === "done") S.seen[t.id] = t.status_ms;
@@ -522,6 +529,7 @@
     $(".send").disabled = !ta.value.trim() || !(t && t.caps.includes("send")) || !!S.busy;
   });
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.getElementById("zoom")) { e.preventDefault(); closeZoom(); return; }
     if (e.target.id === "msg" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const s = $(".send"); if (!s.disabled) s.click(); }
     if (e.target.id === "tk" && e.key === "Enter") { e.preventDefault(); const s = $('[data-act="token"]'); if (s && !s.disabled) s.click(); }
     if (e.target.id === "ft" && e.key === "Enter" && !e.isComposing) { e.preventDefault(); act("freetext"); }

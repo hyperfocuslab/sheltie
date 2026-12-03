@@ -86,6 +86,14 @@
       usage: () => call("GET", "/api/usage?range=today"),
       terminals: () => call("GET", "/api/terminals"),
       transcript: (id, limit) => call("GET", `/api/terminals/${q(id)}/transcript?limit=${limit || 50}`),
+      /** 대화 첨부 바이트를 Bearer 헤더로 받아 Blob으로 준다(<img>에는 토큰을 못 넣는다). */
+      async attachment(id, ref) {
+        let res;
+        try { res = await doFetch(`/api/terminals/${q(id)}/attachment?ref=${q(ref)}`, { method: "GET", headers: { Authorization: "Bearer " + token }, cache: "no-store" }); } catch (_) { throw new ApiError(0, "network"); }
+        if (res.status === 401) { save(null); onUnauthorized(); throw new ApiError(401, "unauthorized"); }
+        if (!res.ok) throw new ApiError(res.status, "attachment");
+        return res.blob();
+      },
       prompt: (id) => call("GET", `/api/terminals/${q(id)}/prompt`),
       answerPrompt: (id, promptId, answer) => call("POST", `/api/terminals/${q(id)}/prompt/answer`, Object.assign({ prompt_id: promptId }, answer)),
       send: (id, text) => call("POST", `/api/terminals/${q(id)}/send`, { text }),

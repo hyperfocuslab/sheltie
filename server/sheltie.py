@@ -12732,7 +12732,7 @@ WEB_MAX_FILE = 4 * 1024 * 1024
 WEB_MAX_FILES = 200
 WEB_MANIFEST_PREFIX = "web/"
 # 스크립트는 같은 출처 파일만(인라인·eval 없음). 화면 코드가 막대 너비를 style 속성으로 그려서 style만 'unsafe-inline'.
-WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+WEB_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
            "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; "
            "frame-ancestors 'none'")
 WEB_MISSING_TEXT = ("Sheltie 웹 화면 파일이 없다(%s). 서버를 최신 버전으로 다시 설치하면 생긴다: "

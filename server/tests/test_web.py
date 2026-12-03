@@ -93,6 +93,9 @@ class StaticServeTests(StaticHttpBase):
             self.assertNotIn("unsafe-eval", csp)
             self.assertNotRegex(csp.split("script-src", 1)[1].split(";", 1)[0], "unsafe-inline")
             self.assertIn("frame-ancestors 'none'", csp)
+            # 첨부 사진은 Bearer fetch → blob URL로 넣는다. blob은 img-src에만 연다.
+            self.assertIn("blob:", csp.split("img-src", 1)[1].split(";", 1)[0])
+            self.assertNotIn("blob:", csp.split("script-src", 1)[1].split(";", 1)[0])
             self.assertIn("cache-control", h)
             self.assertEqual(h["referrer-policy"], "no-referrer")
 
