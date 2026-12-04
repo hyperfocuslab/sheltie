@@ -141,6 +141,35 @@ def free_port():
     return port
 
 
+def en_messages():
+    t = read(INSTALL)
+    body = t[t.index("# messages-en begin"):t.index("# messages-en end")]
+    return {k: v.replace("''", "'") for k, v in re.findall(r"^\s*(\w+) = '(.*)'$", body, re.M)}
+
+
+class InstallPs1LangTest(unittest.TestCase):
+    """영어 문구 표(PowerShell 없이 정적으로): 한국어 표와 같은 키·같은 {n} 자리, ASCII만, 언어 고르는 코드가 있다."""
+
+    def test_same_keys_and_placeholders(self):
+        ko, en = messages(), en_messages()
+        self.assertEqual(set(ko) - {"xml_comment", "xml_desc"}, set(en))  # xml_*은 작업 정의라 한국어 그대로
+        for k, v in en.items():
+            self.assertEqual(sorted(set(re.findall(r"\{\d\}", ko[k]))), sorted(set(re.findall(r"\{\d\}", v))), k)
+
+    def test_file_stays_ascii_and_picks_language(self):
+        raw = open(INSTALL, "rb").read()
+        self.assertTrue(all(b < 128 for b in raw), "install.ps1은 순수 ASCII여야 한다")
+        t = read(INSTALL)
+        self.assertIn("Get-UICulture", t)
+        self.assertIn("SHELTIE_LANG", t)
+
+    def test_tailscale_missing_english(self):
+        v = en_messages()["no_ts"]
+        self.assertIn("https://tailscale.com/download", v)
+        self.assertIn("both", v)
+        self.assertIn("same account", v)
+
+
 @unittest.skipUnless(PS and os.name == "nt", "Windows PowerShell이 없다(Windows에서만 돈다)")
 class InstallPs1Test(unittest.TestCase):
     def setUp(self):
@@ -215,6 +244,7 @@ class InstallPs1Test(unittest.TestCase):
         sysroot = os.environ.get("SystemRoot", r"C:\Windows")
         env = {k: v for k, v in os.environ.items() if not k.startswith("SHELTIE_")}
         env.update({
+            "SHELTIE_LANG": "ko",  # 문구 검사는 한국어판으로(영어판 표는 InstallPs1LangTest가 정적으로 본다)
             "PATH": os.pathsep.join([self.bin, os.path.join(sysroot, "System32"), sysroot,
                                      os.path.join(sysroot, "System32", "WindowsPowerShell", "v1.0")]),
             "USERPROFILE": self.profile, "HOME": self.profile, "LOCALAPPDATA": self.local,

@@ -930,6 +930,23 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.req("GET", "/api/health"), (200, {"ok": True, "name": hr.machine_name(), "started": round(hr.PROCESS_STARTED, 3), "server_version": hr.SERVER_VERSION,
                                                                "push": {"last_success_at": None, "relay_limited_at": None, "failing": False}}))
 
+    def test_terminals_survive_hc_ls_failure(self):
+        """hc ls가 실패해도(소켓 경로 너무 김 등) 앱 연결이 되게 200으로 훅 세션만 돌려주고 hc_error를 준다."""
+        def boom():
+            raise hr.HcError('{"error":{"kind":"usage","message":"socket path too long"}}')
+        self.hc.ls = boom
+        self.app.hooks.ls = lambda: [{"address": "hk1", "name": "hook", "cwd": "/w", "agent": "claude",
+                                      "state": "live", "turn": 1}]
+        code, body = self.req("GET", "/api/terminals")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["hc_error"], "usage")
+        self.assertEqual([t["id"] for t in body["terminals"]], ["hk1"])
+        # hc 전용 기능은 기존처럼 오류
+        self.assertEqual(self.req("GET", "/api/terminals/t12/screen")[0], 502)
+
+    def test_terminals_no_hc_error_field_when_ok(self):
+        self.assertNotIn("hc_error", self.req("GET", "/api/terminals")[1])
+
     def test_terminals_and_screen(self):
         code, body = self.req("GET", "/api/terminals")
         self.assertEqual(code, 200)
@@ -2042,3 +2059,20 @@ class DefaultRelayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CliLangTest(unittest.TestCase):
+    """명령줄 출력 언어: SHELTIE_LANG 우선, 없으면 LC_ALL → LC_MESSAGES → LANG이 ko면 한국어, 그 밖은 영어."""
+    def test_rules(self):
+        self.assertTrue(hr.cli_ko({"SHELTIE_LANG": "ko", "LANG": "en_US.UTF-8"}))
+        self.assertFalse(hr.cli_ko({"SHELTIE_LANG": "en", "LANG": "ko_KR.UTF-8"}))
+        self.assertTrue(hr.cli_ko({"LANG": "ko_KR.UTF-8"}))
+        self.assertFalse(hr.cli_ko({"LC_ALL": "en_US.UTF-8", "LANG": "ko_KR.UTF-8"}))
+        self.assertFalse(hr.cli_ko({}))
+
+    def test_pair_english(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"SHELTIE_LANG": "en"}):
+            rc = hr.cmd_pair(out=out, cfg={"token": "x" * 32, "public_url": "https://pc.example.ts.net:8790"})
+        self.assertEqual(rc, 0)
+        self.assertIn("Scan this QR with the Sheltie app", out.getvalue())

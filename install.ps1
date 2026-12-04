@@ -22,8 +22,8 @@
 #   SHELTIE_TAILSCALE (tailscale CLI path), SHELTIE_SKIP_TAILSCALE=1 (skip tailscale check/serve/pair; for tests),
 #   SHELTIE_HEALTH_TRIES (health check attempts, default 10), SHELTIE_STOP_WAIT (seconds to wait for the old
 #   server to free its port before killing it, default 15)
-#   herdr-core (hc) is optional. Without it hooks, approvals, transcripts and new Claude Code / Codex / Antigravity
-#   sessions (ACP) work; the terminal view, new sessions of other agents and `sheltie run` need hc. An hc already
+#   herdr-core (hc) is optional. Without it hooks, approvals, transcripts and new Claude Code, Codex, Antigravity, Gemini CLI, Copilot, Cursor, OpenCode, Qwen Code and Grok
+#   sessions (ACP) work; the live terminal view, key input, `sheltie run` and Amp sessions need hc. An hc already
 #   installed is found and used.
 #   -WithHc / SHELTIE_WITH_HC=1: when hc.exe is missing, download the pinned herdr-core zip, check it against the
 #   SHA256 below and install it into %LOCALAPPDATA%\Programs\herdr-core (failure never stops this install).
@@ -37,7 +37,7 @@
 #   user PATH (HKCU\Environment, or the key in SHELTIE_ENV_KEY; for tests). Uninstall removes both.
 # The server starts at logon via Task Scheduler ("Sheltie") in the desktop session, non-elevated.
 # This file must stay pure ASCII with no BOM: irm | iex chokes on a BOM, and PS 5.1 -File reads BOM-less files as cp949.
-# User-facing Korean text lives in $MSG below as Base64 of UTF-8 bytes.
+# User-facing Korean text lives in $MSG below as Base64 of UTF-8 bytes; the English text is plain ASCII in $MSG_EN (language: SHELTIE_LANG=en|ko, else the UI culture).
 & {
   try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
   $ProgressPreference = 'SilentlyContinue'
@@ -133,8 +133,8 @@
     dry_pair = 'KyB7MH0gezF9IHBhaXI=' # dry-run pair
     pair_fail = '7ISk7LmY64qUIOuBneuCrOyngOunjCBwYWlyIOuqheugueydtCDsl4bqsbDrgpgg7Iuk7Yyo7ZaI64ukLiDshJzrsoTrpbwg7LWc7IugIOuyhOyghOycvOuhnCDrsJvslYQg64uk7IucIOyLpO2Wie2VmOqxsOuCmCwg7JWx7JeQIOyjvOyGjOyZgCDthqDtgbAoezB9KeydhCDsp4HsoJEg7J6F66Cl7ZW06528Lg==' # pair failed
     pair_skipped = 'KHRhaWxzY2FsZSDsl4bsnbQg7ISk7LmY7ZW07IScIHBhaXLripQg6rG064SI65yAKQ==' # pair skipped
-    no_hc_done1 = 'aGVyZHItY29yZSDsl4bsnbQg7ISk7LmY7ZaI64ukLiDsirnsnbjCt+yniOusuCDri7UsIOuMgO2ZlCDrs7TquLAsIO2PsOyXkOyEnCBDbGF1ZGUgQ29kZcK3Q29kZXjCt0FudGlncmF2aXR5IOyDiCDshLjshZjsnYAg6re464yA66GcIOuQnOuLpC4=' # installed without hc
-    no_hc_done2 = '7YSw66+464SQIO2ZlOuptCDrs7TquLAsIOq3uCDrsJbsnZgg7JeQ7J207KCE7Yq4IOyDiCDshLjshZgsIHNoZWx0aWUgcnVu7J2AIGhlcmRyLWNvcmXqsIAg7ZWE7JqU7ZWY64ukOiDshKTsuZjquLDrpbwgLVdpdGhIY+uhnCDri6Tsi5wg7Iuk7ZaJKGlybeycvOuhnCDshKTsuZjtlojsnLzrqbQgJGVudjpTSEVMVElFX1dJVEhfSEM9JzEnIOuSpOyXkCDqsJnsnYAg7ZWcIOykhCku' # what needs hc
+    no_hc_done1 = 'aGVyZHItY29yZSDsl4bsnbQg7ISk7LmY7ZaI64ukLiDtm4XCt+yKueyduMK37KeI66y4IOuLtcK364yA7ZmUIOuztOq4sOyZgCDtj7Dsl5DshJwgQ2xhdWRlIENvZGXCt0NvZGV4wrdBbnRpZ3Jhdml0ecK3R2VtaW5pIENMScK3Q29waWxvdMK3Q3Vyc29ywrdPcGVuQ29kZcK3UXdlbiBDb2RlwrdHcm9rIOyDiCDshLjshZjsnYAg6re464yA66GcIOuQnOuLpC4=' # installed without hc
+    no_hc_done2 = '7Iuk7Iuc6rCEIO2EsOuvuOuEkCDtmZTrqbQsIO2CpCDsnoXroKUsIHNoZWx0aWUgcnVuLCBBbXAg7IS47IWY7J2AIGhlcmRyLWNvcmXqsIAg7ZWE7JqU7ZWY64ukOiDshKTsuZjquLDrpbwgLVdpdGhIY+uhnCDri6Tsi5wg7Iuk7ZaJKGlybeycvOuhnCDshKTsuZjtlojsnLzrqbQgJGVudjpTSEVMVElFX1dJVEhfSEM9JzEnIOuSpOyXkCDqsJnsnYAg7ZWcIOykhCku' # what needs hc
     hk_skip = 'KHswfTogezF9IOyXhuydjCwg7ZuFIOqxtOuEiOucgCk=' # hk_skip
     hk_added = 'ezB9ezF9IO2bhSDrk7HroZ06IHsyfQ==' # hk_added
     hk_updated = 'ezB9ezF9IO2bhSDqsLHsi6A6IHsyfQ==' # hk_updated
@@ -160,7 +160,7 @@
     mig_moved = '7ISk7KCV7J2EIOyYruqyvOuLpDogezB9IC0+IHsxfQ==' # config moved
     mig_link = 'ezB9IOqwgCDrp4Htgazri6QuIOunge2BrCDrjIDsg4Eg7Y+0642U66W8IHsxfSDroZwg7Jiu6riw6rGw64KYIHsxfSDrp4Htgazrpbwg7IOI66GcIOunjOuToCDrkqQg64uk7IucIOyLpO2Wie2VtOudvC4=' # old config is a link
     mig_hooks_left = '6rK96rOgOiDtm4XsnbQg7JWE7KeBIOydtOyghCDshJzrsoQg7YyM7J287J2EIOu2gOuluOuLpCh7MH0pLiB7MX0g7J2AIOyngOyasOyngCDslYrslZjri6QuIO2bheqzvCDtlajqu5ggaW5zdGFsbC5wczHsnYQg64uk7IucIOyLpO2Wie2VmOqxsOuCmCDqt7gg7YyM7J287JeQ7IScICd7Mn0nIGhvb2sg7ZWt66qp7J2EIOyngOybjOudvC4=' # old hooks left
-    help6 = 'ICAtV2l0aEhjOiBoYyhoZXJkci1jb3JlKeqwgCDsl4bsnLzrqbQg6rOg7KCVIOuyhOyghOydhCDrsJvslYQg7ZW07Iuc66W8IO2ZleyduO2VmOqzoCDshKTsuZjtlZzri6Qo7ZmY6rK967OA7IiYIFNIRUxUSUVfV0lUSF9IQz0xKS4g6riw67O47J2AIOuwm+yngCDslYrripTri6Qo7JeG7Ja064+EIENsYXVkZSBDb2RlwrdDb2RleMK3QW50aWdyYXZpdHkg7IOIIOyEuOyFmOydgCDrkJzri6QpLiAtTm9IY8K3U0hFTFRJRV9OT19IQz0x7J2AIOyYiOyghCDsmLXshZgo67Cb6riw66eMIO2VnOuLpCku' # help line 6
+    help6 = 'ICAtV2l0aEhjOiBoYyhoZXJkci1jb3JlKeqwgCDsl4bsnLzrqbQg6rOg7KCVIOuyhOyghOydhCDrsJvslYQg7ZW07Iuc66W8IO2ZleyduO2VmOqzoCDshKTsuZjtlZzri6Qo7ZmY6rK967OA7IiYIFNIRUxUSUVfV0lUSF9IQz0xKS4g6riw67O47J2AIOuwm+yngCDslYrripTri6Qo7JeG7Ja064+EIEFDUOuhnCDrkJjripQg7JeQ7J207KCE7Yq4IOyDiCDshLjshZjsnYAg65Cc64ukKS4gLU5vSGPCt1NIRUxUSUVfTk9fSEM9MeydgCDsmIjsoIQg7Ji17IWYKOuwm+q4sOunjCDtlZzri6QpLg==' # help line 6
     hc_skip = 'KGhlcmRyLWNvcmUg7J6Q64+ZIOyEpOy5mCDqsbTrhIjrnIAp' # hc auto-install skipped
     hc_fail = 'aGVyZHItY29yZSDsnpDrj5kg7ISk7LmY66W8IOuquyDtlojri6QoezB9KS4=' # hc auto-install failed
     hc_http = 'aGVyZHItY29yZeuKlCBodHRwc+uhnOunjCDrsJvripTri6Q6IHswfQ==' # hc download https only
@@ -233,10 +233,167 @@
     wrap_done = 'Y2xhdWRlIO2VqOyImOuKlCDsg4ggUG93ZXJTaGVsbCDssL3rtoDthLAg7KCB7Jqp65Cc64ukKOyngOq4iCDssL3snYAgLiAkUFJPRklMRSkuIOybkOuemCBjbGF1ZGXroZwg652E7Jqw66Ck66m0ICRlbnY6U0hFTFRJRV9OT19XUkFQPTEg7ISk7KCVIO2bhCDsi6TtlontlZjqsbDrgpggJiAoR2V0LUNvbW1hbmQgY2xhdWRlIC1Db21tYW5kVHlwZSBBcHBsaWNhdGlvbiku' # wrap_done
     help8 = 'ICAtTm9XcmFwQ2xhdWRlOiBQb3dlclNoZWxsIO2UhOuhnO2VhOyXkCBjbGF1ZGXrpbwgc2hlbHRpZSBydW4gY2xhdWRl66GcIOqwkOyLuOuKlCDtlajsiJjrpbwg64Sj7KeAIOyViuuKlOuLpCjshKTsoJUgd3JhcF9jbGF1ZGU6IGZhbHNlLCDri6Tsi5wg7ISk7LmY7ZW064+EIOq3uOuMgOuhnCkuIO2ZmOqyveuzgOyImCBTSEVMVElFX05PX1dSQVBfQ0xBVURFPTEuIOq4sOuzuOydgCDthLDrr7jrhJDsl5DshJwg66y76rOgIOuEo+uKlOuLpC4=' # help8
     wrap_policy = 'ezB9OiBQb3dlclNoZWxsIOyLpO2WiSDsoJXssYXsnbQgezF96528IOydtCDtlITroZztlYTsnYQg7J297KeAIOuqu+2VtCBjbGF1ZGUg7ZWo7IiY66W8IOuEo+yngCDslYrripTri6Qo7J6I642YIOu4lOuhneydgCDsp4DsmrTri6QpLiDsvJzroKTrqbQgU2V0LUV4ZWN1dGlvblBvbGljeSAtU2NvcGUgQ3VycmVudFVzZXIgUmVtb3RlU2lnbmVkIOulvCDsi6TtlontlZwg65KkIOyEpOy5mOq4sOulvCDri6Tsi5wg64+M66Ck6528Lg==' # wrap_policy
+    next_scan = '7Y+w7J2YIFNoZWx0aWUg7JWx7JeQ7IScIOychCBRUuydhCDsiqTsupTtlZjrqbQg7Jew6rKw65Cc64ukLg==' # next: scan the QR
   }
   # messages end
+  # English table for the same keys (plain ASCII). T picks it unless the UI language is Korean.
+  # messages-en begin
+  $MSG_EN = @{
+    next_scan = 'Next: open the Sheltie app on your phone and scan the QR code above.'
+    help1 = 'Sheltie installer (Windows). Usage: powershell -File install.ps1 [-DryRun] [-Uninstall] [-Help]'
+    help2 = '  When run through iex you cannot pass arguments: set SHELTIE_UNINSTALL=1 to uninstall.'
+    help3 = '  Environment variables: SHELTIE_SRC, SHELTIE_HC, SHELTIE_PORT (default 8790), SHELTIE_PYTHON,'
+    help4 = '  SHELTIE_TAILSCALE, SHELTIE_SKIP_TAILSCALE=1, SHELTIE_HEALTH_TRIES (default 10), SHELTIE_LANG=en|ko'
+    unknown_opt = 'Unknown option: {0} (-DryRun, -Uninstall)'
+    port_nan = 'SHELTIE_PORT must be a number: {0}'
+    port_range = 'Port must be between 1 and 65535: {0}'
+    no_task = '(no registered task)'
+    serve_off_fail = 'tailscale serve could not be turned off (it may already be off)'
+    dry_delete = '+ delete {0} {1}'
+    uninstalled = 'Uninstalled. Config and token were kept: {0} (delete it yourself to remove them)'
+    win_only = 'This installer only runs on Windows.'
+    no_python = 'python not found. Install Python 3.9 or newer from https://www.python.org/downloads/ and run this again (turn on "Add python.exe to PATH" in the installer). If it is somewhere else, set SHELTIE_PYTHON=<path>.'
+    old_python = 'python is older than 3.9 ({0}). Install a newer version from python.org.'
+    no_hc = 'hc (herdr-core) not found. Install herdr-core first: powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex" (it creates %LOCALAPPDATA%\Programs\herdr-core\hc.exe). If it is somewhere else, set SHELTIE_HC=<path>.'
+    no_ts = 'Tailscale was not found. Sheltie needs Tailscale on both this PC and your phone, signed in to the same account on both. Install it from https://tailscale.com/download, sign in, then run this again.'
+    ts_logged_out = 'Tailscale is not signed in. Open the Tailscale app and sign in (use the same account as on your phone), then run this again.'
+    src_https = 'The server file is only downloaded over https: {0}'
+    dry_mkdir = '+ create folder {0}'
+    dry_copy = '+ copy {0} -> {1}'
+    dl_fail = 'Could not download the server file: {0}'
+    src_missing = 'Server file not found: {0}'
+    src_empty = 'The downloaded server file is empty: {0}'
+    src_badpy = 'The downloaded server file is not valid Python: {0}'
+    dry_init = '+ {0} {1} init'
+    cfg_read = 'Could not read the config file: {0}'
+    cfg_write = 'Could not update the config file: {0}'
+    dry_xml = '+ write {0} (pythonw={1}, server={2}, log={3})'
+    xml_fail = 'Could not create the task XML.'
+    create_fail = 'Could not register the task with Task Scheduler. Try it yourself: schtasks /Create /TN "{0}" /XML "{1}" /F'
+    run_fail = 'Could not start the task. Try it yourself: schtasks /Run /TN "{0}" (log: {1})'
+    funnel1 = 'Tailscale Funnel is on for port {0}. As it is, the server is exposed to the internet.'
+    funnel2 = 'Turn Funnel off, then run this again: {0} funnel --https={1} off'
+    funnel3 = '(to see the current setting: {0} funnel status)'
+    serve_exists = 'tailscale serve is already set up (:{0}).'
+    serve_fail = 'tailscale serve failed. In the Tailscale admin console (DNS tab), check that HTTPS certificates are enabled, then try it yourself: {0} serve --bg --https={1} http://127.0.0.1:{1}'
+    ts_skipped = '(tailscale skipped)'
+    dry_health = '+ GET http://127.0.0.1:{0}/api/health (with token)'
+    no_health = 'The server is not responding. Check the log: Get-Content -Tail 30 "{0}"'
+    health_ok = 'Server is running (port {0}).'
+    dry_pair = '+ {0} {1} pair'
+    pair_fail = 'The install finished, but the pair command is missing or failed. Run the installer again with the latest server, or enter the address and token ({0}) in the app by hand.'
+    pair_skipped = '(installed without tailscale, so pairing is skipped)'
+    no_hc_done1 = 'Installed without herdr-core. Hooks, approvals, answering questions, viewing conversations and starting new Claude Code, Codex, Antigravity, Gemini CLI, Copilot, Cursor, OpenCode, Qwen Code and Grok sessions from your phone still work.'
+    no_hc_done2 = 'The live terminal view, key input, sheltie run and Amp sessions need herdr-core: run the installer again with -WithHc (if you installed with irm, set $env:SHELTIE_WITH_HC=''1'' and run the same line).'
+    hk_skip = '({0}: {1} not found, hooks skipped)'
+    hk_added = '{0}{1} hook added: {2}'
+    hk_updated = '{0}{1} hook updated: {2}'
+    hk_unchanged = '{0} hook is already registered: {1}'
+    hk_removed = '{0}{1} hook removed: {2} (backup {2}.sheltie-bak is kept)'
+    hk_absent = '{0}: no Sheltie hook found ({1})'
+    hk_broken = 'Warning: {0} is not valid JSON, so it was left alone. Fix it and run this again.'
+    hk_fail = 'Warning: could not process the {0} hook ({1}). Continuing the install.'
+    hk_nopy = 'python not found, so the agent hooks were left in place. Remove the ''sheltie.py'' hook entries from %USERPROFILE%\.claude\settings.json, %USERPROFILE%\.codex\hooks.json and %USERPROFILE%\.qwen\settings.json, and %USERPROFILE%\.config\opencode\plugins\sheltie.js by hand.'
+    hk_off = '(-NoHooks: hook registration skipped)'
+    hk_restart = 'Restart any Claude Code, Codex, Qwen Code or OpenCode sessions that are already running, or the hooks will not apply to them.'
+    cx_trust_dry = '(dry-run) trust the Sheltie hooks in Codex (codex app-server)'
+    cx_trust_fail = 'Warning: could not register trust for the Sheltie hooks in Codex ({0}). Approve them with /hooks in the Codex CLI, or on the hooks screen in the Codex app settings.'
+    help5 = '  -NoHooks: skip registering (or removing) hooks for Claude Code, Codex and Qwen Code and the OpenCode plugin. The install continues without hc (official hooks only).'
+    port_busy = 'Port {0} is still in use by another program. Stop that program and run this again.'
+    old_health = 'The old server is still answering. Waiting for the new server...'
+    unexpected = 'Unexpected error: {0}'
+    mig_found = 'Found a previous install. Stopping its service and moving it to the new location.'
+    mig_keep = 'Warning: {0} already exists, so the old config ({1}) was not moved and is left as it is.'
+    mig_dry_mv = '+ move {0} -> {1} (paths inside are updated too)'
+    mig_fail = 'Could not move the old config folder: {0} -> {1}. Nothing was deleted. Check the permissions and run this again.'
+    mig_fix_fail = 'The config folder was moved but the paths inside could not be updated: {0} (change apns_key_path etc. to {1} by hand)'
+    mig_moved = 'Config moved: {0} -> {1}'
+    mig_link = '{0} is a symlink. Move the folder it points to into {1}, or create a new {1} symlink, then run this again.'
+    mig_hooks_left = 'Warning: hooks still call the old server file ({0}). {1} was not deleted. Run install.ps1 again, or remove the ''{2}'' hook entries from those files.'
+    help6 = '  -WithHc: if hc (herdr-core) is missing, download the pinned version, check its hash and install it (env SHELTIE_WITH_HC=1). Off by default (new sessions of agents that use ACP work without it). -NoHc and SHELTIE_NO_HC=1 are old options (accepted only).'
+    hc_skip = '(herdr-core auto install skipped)'
+    hc_fail = 'Could not install herdr-core automatically ({0}).'
+    hc_http = 'herdr-core is only downloaded over https: {0}'
+    hc_dry = '+ install herdr-core {0} ({1})'
+    hc_installing = 'Installing herdr-core {0} ({1})'
+    hc_dl = 'download failed: {0}'
+    hc_nofile = 'file not found: {0}'
+    hc_sum = 'checksum mismatch: the downloaded file is not the expected one'
+    hc_noarch = '(herdr-core auto install skipped: no build for this CPU)'
+    hc_nosum = 'no checksum to verify against'
+    hc_extract = 'could not extract the archive'
+    hc_nocore = 'the downloaded bundle has no herdr-core or is incomplete'
+    hc_norun = 'the downloaded herdr-core does not run on this machine'
+    hc_copy = 'could not install to {0}'
+    hc_mirror = 'Could not download herdr-core from the original address ({0}). Trying the mirror ({1})'
+    hc_dry_mirror = '+   if that fails, download from the mirror ({0})'
+    hc_nohc = 'hc was still not found after the install'
+    cmd_foreign = '{0} already exists and was not made by Sheltie, so it was left alone. The sheltie command was not created.'
+    cmd_dry = '+ write {0} (sheltie run <agent>)'
+    cmd_fail = 'Could not create the sheltie command: {0}'
+    hc_path_added = 'Added {0} to your user PATH. hc is found from the next new terminal.'
+    cmd_path_added = 'Added {0} to your user PATH. Open a new terminal to use the sheltie command.'
+    cmd_path_dry = '+ add {0} to the user PATH'
+    cmd_path_dry_rm = '+ remove {0} from the user PATH'
+    upd_start = 'Sheltie server update: {0} -> {1}'
+    upd_abort = 'Update stopped: {0}'
+    upd_nocfg = 'No config found: {0}'
+    upd_noserver = 'No installed server file: {0}'
+    upd_nosrc = 'No new server file: {0}'
+    upd_badpy = 'The new server file is not valid Python: {0}'
+    upd_nover = 'The new server file has no SERVER_VERSION: {0}'
+    upd_down = 'The version does not go up ({0} -> {1})'
+    upd_token = 'Could not read the token from the config: {0}'
+    upd_keep = 'Could not keep the current server: {0}'
+    upd_place = 'Could not place the new server file: {0}'
+    upd_portbusy = 'The old server did not release port {0}, so it was started again'
+    upd_dry = '+ {0} -> {0}.prev, {1} -> {0}, re-register hooks, restart the task, check for {3} within {2}s (roll back if not)'
+    upd_ok = 'Update done: {0}'
+    upd_rb = 'The new server ({0}) did not answer within {1}s. Rolling back to the previous server ({2}).'
+    upd_rb_reason = 'The new server did not answer /api/health with {1} within {0}s'
+    upd_rb_ok = 'Rolled back to the previous server ({0}).'
+    upd_rb_fail = 'Warning: the restored server does not answer either. Check the log: {0}'
+    upd_rb_copy = 'Warning: could not restore the previous server file. Copy it back yourself: {0} -> {1}'
+    upd_status_fail = 'Warning: could not write the update result: {0}'
+    upd_nohooks = '(hook registration skipped)'
+    upd_run_fail = 'Warning: could not restart the task ({0}).'
+    task_bad = 'SHELTIE_TASK may contain only letters, digits, spaces, dots, underscores and hyphens: {0}'
+    src_manifest_fail = 'Could not download the release manifest.json: {0}'
+    src_hash = 'The downloaded server file does not match the hash in the release manifest.json: {0}'
+    upd_task_fail = 'Warning: could not change the task definition ({0}). The task may have been installed with admin rights. Run the installer once more from a normal PowerShell to apply it.'
+    upd_err = 'Error during update: {0}'
+    web_none = '(no web files: {0})'
+    dry_web = '+ web files {0} -> {1}'
+    web_fail = 'Warning: could not place the web files. The server is installed anyway (the web screen is filled in at the next update).'
+    web_fallback = 'PC web screen: http://localhost:{0}/'
+    upd_web_nodir = 'The downloaded web files folder is missing: {0}'
+    upd_web_place = 'Could not place the web files: {0}'
+    upd_web_skip = 'Warning: could not download the web files, so the previous ones stay (the server update continues).'
+    upd_web_rb = 'Warning: could not restore the previous web files: {0}'
+    help7 = '  -NoAutoUpdate: turn off server auto-update (config auto_update: false, kept on reinstall). -Update is called by auto-update (not for people).'
+    wrap_ask = 'Wrap claude with Sheltie? This lets you send text and view the screen from your phone [Y/n]'
+    wrap_added = 'Added the claude function to {0}.'
+    wrap_removed = 'Removed the claude function from {0}.'
+    wrap_dry_add = '+ add the claude function block to {0}'
+    wrap_dry_rm = '+ remove the claude function block from {0}'
+    wrap_link = '{0} is a symlink, so it was left alone. Add the claude function yourself (its text is WRAP_BLOCK in install.ps1).'
+    wrap_noend = 'Warning: {0} has a start marker but no end marker, so it was left alone.'
+    wrap_fail = 'Warning: could not update {0} ({1}). Continuing the install.'
+    wrap_cfg_fail = 'Warning: could not save wrap_claude in the config ({0}).'
+    wrap_done = 'The claude function applies from a new PowerShell window (in this one: . $PROFILE). To start the original claude, set $env:SHELTIE_NO_WRAP=1 first, or run & (Get-Command claude -CommandType Application).'
+    help8 = '  -NoWrapClaude: do not add a function to the PowerShell profiles that wraps claude as sheltie run claude (config wrap_claude: false, kept on reinstall). Env SHELTIE_NO_WRAP_CLAUDE=1. By default it asks on a console and adds it.'
+    wrap_policy = '{0}: the PowerShell execution policy is {1}, so this profile cannot be read and the claude function is not added (an old block is removed). To enable it, run Set-ExecutionPolicy -Scope CurrentUser RemoteSigned and run the installer again.'
+  }
+  # messages-en end
+  # UI language: SHELTIE_LANG=en|ko forces it, otherwise Korean when (Get-UICulture).Name starts with ko, else English.
+  $UILANG = 'en'
+  if ($env:SHELTIE_LANG -and ($env:SHELTIE_LANG -match '^(ko|en)')) { $UILANG = $Matches[1].ToLower() }
+  else { try { if ((Get-UICulture).Name -like 'ko*') { $UILANG = 'ko' } } catch {} }
+  $env:SHELTIE_LANG = $UILANG  # the server (pair, codex-trust) speaks the same language
   function T([string]$Key) {
-    $s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($MSG[$Key]))
+    # xml_* go into the task definition (compared with deploy/windows-task.xml), so they stay Korean in every language.
+    if ($UILANG -eq 'en' -and $MSG_EN.ContainsKey($Key)) { $s = $MSG_EN[$Key] }
+    else { $s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($MSG[$Key])) }
     if ($args.Count -gt 0) { return ($s -f $args) }
     return $s
   }
@@ -2035,6 +2192,7 @@ if n != c:
     if (-not $DRY) { Show-WebUrl }
     if (-not $NOHOOKS) { Say (T 'hk_restart') }
     if ($wrapDone -and -not $DRY) { Say (T 'wrap_done') }
+    if ($TS -and -not $DRY) { Say (T 'next_scan') }
     if (-not $HC) { Say (T 'no_hc_done1'); Say (T 'no_hc_done2') }
   } catch {
     if ($_.Exception.Message -ne 'HRExit') {

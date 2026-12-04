@@ -91,7 +91,7 @@ class InstallTest(unittest.TestCase):
         os.chmod(p, 0o755)
 
     def run_install(self, *args, **extra):
-        env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
+        env = {"SHELTIE_LANG": "ko", "HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
                "TS_SERVE_FILE": self.ts_serve_file, "SHELTIE_SRC": self.stub,
                "SHELTIE_HEALTH_TRIES": "2", "TS_SERVE_JSON": self.ts_serve_json,
                "SHELTIE_SYS_AGENTS_DIR": self.sys_dir}
@@ -274,7 +274,7 @@ class InstallTest(unittest.TestCase):
         lone = os.path.join(self.tmp, "lone")
         os.makedirs(lone)
         shutil.copy(INSTALL, lone)
-        env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
+        env = {"SHELTIE_LANG": "ko", "HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
                "TS_SERVE_FILE": self.ts_serve_file, "SHELTIE_SRC": self.stub, "SHELTIE_HEALTH_TRIES": "2",
                "TS_SERVE_JSON": self.ts_serve_json, "SHELTIE_SYS_AGENTS_DIR": self.sys_dir}
         r = subprocess.run(["sh", os.path.join(lone, "install.sh")], env=env, capture_output=True, text=True)
@@ -285,7 +285,7 @@ class InstallTest(unittest.TestCase):
         lone = os.path.join(self.tmp, "lone2")
         os.makedirs(lone, exist_ok=True)
         shutil.copy(INSTALL, lone)
-        env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
+        env = {"SHELTIE_LANG": "ko", "HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
                "TS_SERVE_FILE": self.ts_serve_file, "SHELTIE_HEALTH_TRIES": "2", "STUB_SRC": self.stub,
                "TS_SERVE_JSON": self.ts_serve_json, "SHELTIE_SYS_AGENTS_DIR": self.sys_dir,
                "STUB_MANIFEST": self.stub_manifest()}
@@ -335,7 +335,7 @@ class InstallTest(unittest.TestCase):
     def test_piped_from_folder_with_server_file_still_uses_github(self):
         # curl | sh 는 $0이 "sh"라서, 서버 파일이 있는 폴더(이 저장소 루트)에서 돌려도 그 파일을 쓰면 안 된다.
         self.fake("curl", self.FAKE_CURL_DL)
-        env = {"HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
+        env = {"SHELTIE_LANG": "ko", "HOME": self.home, "PATH": self.bin + ":/usr/bin:/bin", "FAKE_LOG": self.log,
                "TS_SERVE_FILE": self.ts_serve_file, "SHELTIE_HEALTH_TRIES": "2", "STUB_SRC": self.stub,
                "TS_SERVE_JSON": self.ts_serve_json, "SHELTIE_SYS_AGENTS_DIR": self.sys_dir,
                "STUB_MANIFEST": self.stub_manifest()}
@@ -1244,6 +1244,61 @@ exit ${LAUNCHCTL_RC:-0}
 """
 # 가짜 curl: health 응답 파일이 있으면 내보내고, 없으면 연결 실패처럼 끝난다.
 FAKE_CURL_HEALTH = '[ -f "$HEALTH_FILE" ] || exit 7; cat "$HEALTH_FILE"'
+
+
+@unittest.skipIf(os.name == "nt", "맥 전용")
+class InstallLangTest(unittest.TestCase):
+    """출력 언어: SHELTIE_LANG, 없으면 LC_ALL → LC_MESSAGES → LANG(ko로 시작하면 한국어, 아니면 영어). 드라이런만 돈다."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="shl")
+        self.home = os.path.join(self.tmp, "h")
+        os.makedirs(self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_dry(self, **env):
+        base = {"HOME": self.home, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SHELTIE_LABEL": "com.hyperfocuslab.sheltie-lang",
+                "SHELTIE_PORT": "8792", "SHELTIE_SYS_AGENTS_DIR": os.path.join(self.tmp, "s"), "SHELTIE_SKIP_TAILSCALE": "1"}
+        base.update(env)
+        return subprocess.run(["sh", INSTALL, "--dry-run"], env=base, capture_output=True, text=True, timeout=60,
+                              start_new_session=True)
+
+    def test_english_by_default_and_for_non_korean_locales(self):
+        for env in ({}, {"LANG": "en_US.UTF-8"}, {"LANG": "C"}, {"LC_ALL": "ja_JP.UTF-8", "LANG": "ko_KR.UTF-8"}):
+            r = self.run_dry(**env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("(tailscale skipped)", r.stdout, env)
+            self.assertNotRegex(r.stdout + r.stderr, "[가-힣]", env)
+
+    def test_korean_locales(self):
+        for env in ({"LANG": "ko_KR.UTF-8"}, {"LC_MESSAGES": "ko_KR.UTF-8", "LANG": "en_US.UTF-8"},
+                    {"LC_ALL": "ko_KR.UTF-8", "LANG": "en_US.UTF-8"}):
+            r = self.run_dry(**env)
+            self.assertIn("(tailscale 건너뜀)", r.stdout, env)
+
+    def test_sheltie_lang_overrides_locale(self):
+        self.assertIn("(tailscale 건너뜀)", self.run_dry(SHELTIE_LANG="ko", LANG="en_US.UTF-8").stdout)
+        r = self.run_dry(SHELTIE_LANG="en", LANG="ko_KR.UTF-8", LC_ALL="ko_KR.UTF-8")
+        self.assertIn("(tailscale skipped)", r.stdout)
+        self.assertNotRegex(r.stdout, "[가-힣]")
+
+    def test_tailscale_missing_english_message(self):
+        r = self.run_dry(LANG="en_US.UTF-8", SHELTIE_SKIP_TAILSCALE="", SHELTIE_TAILSCALE=os.path.join(self.tmp, "none"))
+        self.assertEqual(r.returncode, 1)
+        for part in ("Tailscale was not found", "both this Mac and your phone", "same account", "https://tailscale.com/download"):
+            self.assertIn(part, r.stderr)
+        self.assertNotRegex(r.stderr, "[가-힣]")
+
+    def test_user_facing_strings_all_go_through_t(self):
+        """한글이 든 say/die/echo 줄은 모두 t "한국어" "English" 로 감싼다(주석·파이썬 조각·내부 파일 내용 제외)."""
+        bad = []
+        for n, line in enumerate(read(INSTALL).splitlines(), 1):
+            code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+            if re.search("[가-힣]", code) and re.match(r"\s*(.*\|\|\s*)?(say|die|echo)\b", code.lstrip()) and "$(t " not in code:
+                bad.append((n, line.strip()[:80]))
+        self.assertEqual(bad, [])
 
 
 @unittest.skipIf(os.name == "nt", "맥 전용")
@@ -2206,7 +2261,7 @@ class InstallWrapClaudeTest(InstallTest):
 
     def install_on_tty(self, answer):
         """진짜 tty(script) 위에서 설치기를 돌리고, 물음이 뜬 뒤에 answer를 친다. stdin은 curl | sh처럼 파이프."""
-        env = dict(os.environ, HOME=self.home, PATH=self.bin + ":/usr/bin:/bin", FAKE_LOG=self.log,
+        env = dict(os.environ, SHELTIE_LANG="ko", HOME=self.home, PATH=self.bin + ":/usr/bin:/bin", FAKE_LOG=self.log,
                    TS_SERVE_FILE=self.ts_serve_file, SHELTIE_SRC=self.stub, SHELTIE_HEALTH_TRIES="2",
                    TS_SERVE_JSON=self.ts_serve_json, SHELTIE_SYS_AGENTS_DIR=self.sys_dir)
         p = subprocess.Popen(["script", "-q", "/dev/null", "sh", INSTALL], env=env, stdin=subprocess.PIPE,

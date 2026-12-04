@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_sheltie import hr  # noqa: E402
@@ -111,7 +112,8 @@ class FakeCodexTest(unittest.TestCase):
         env.update(extra)
         out, err = io.StringIO(), io.StringIO()
         t0 = time.monotonic()
-        rc = hr.cmd_codex_trust([], env=env, out=out, err=err, timeout=timeout)
+        with unittest.mock.patch.dict(os.environ, {"SHELTIE_LANG": env.get("SHELTIE_LANG", "ko")}):  # 출력 문구 언어
+            rc = hr.cmd_codex_trust([], env=env, out=out, err=err, timeout=timeout)
         return rc, out.getvalue(), err.getvalue(), time.monotonic() - t0
 
     def test_trusts_only_sheltie_hooks_with_tui_params(self):

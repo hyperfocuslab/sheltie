@@ -10,8 +10,8 @@
 #   새 버전이 /api/health에 답하지 않으면 sheltie.py.prev로 되돌린다. 결과는 설정 폴더 update_status.json에 남긴다.
 #   SHELTIE_LABEL(launchd 레이블, 기본 com.hyperfocuslab.sheltie): 시험용. 실제 서비스와 겹치지 않게 다른 이름으로 돌린다.
 #   --no-hooks: Claude Code·Codex·Qwen Code 훅과 OpenCode 플러그인 등록(해제)을 건너뜀.
-#   herdr-core(hc)는 선택이다. 없어도 훅·승인·대화 보기와 Claude Code·Codex·Antigravity 새 세션(ACP)이 된다. 터미널 화면 보기,
-#   그 밖의 에이전트 새 세션, sheltie run은 hc가 필요하다. 이미 있는 hc는 찾아 쓰고, 해제는 herdr-core를 지우지 않는다.
+#   herdr-core(hc)는 선택이다. 없어도 훅·승인·대화 보기와 Claude Code·Codex·Antigravity·Gemini CLI·Copilot·Cursor·OpenCode·Qwen Code·Grok 새 세션(ACP)이 된다.
+#   실시간 터미널 화면·키 입력, sheltie run, Amp 세션은 hc가 필요하다. 이미 있는 hc는 찾아 쓰고, 해제는 herdr-core를 지우지 않는다.
 #   --with-hc(SHELTIE_WITH_HC=1과 같다): hc가 없으면 고정 버전(HC_PIN_VERSION) 파일을 받아 이 파일에 박힌 SHA256으로
 #   검증한 뒤 ~/.local/bin에 설치한다. 실패해도 설치는 계속한다. --no-hc·SHELTIE_NO_HC=1은 예전 옵션이라 받기만 한다(--with-hc보다 우선).
 #   원래 주소(HC_BASE_URL)에서 못 받거나 해시가 다르면 우리 미러(HC_MIRROR_URL)에서 같은 파일을 같은 해시로 받는다.
@@ -24,6 +24,18 @@
 #   이전 설치가 있으면 서비스를 내리고 설정 폴더를 새 위치로 옮긴다.
 set -eu
 
+# 출력 언어: SHELTIE_LANG=en|ko로 강제, 아니면 LC_ALL → LC_MESSAGES → LANG 중 처음 값이 있는 것이 ko로 시작하면 한국어, 그 밖은 영어.
+# 사람이 보는 문구는 $(t "한국어" "English")로 쓴다. 로그·주석·내부 식별자는 한국어 그대로.
+case "${SHELTIE_LANG:-}" in
+  ko|KO|ko_*|ko-*) UI=ko ;;
+  en|EN|en_*|en-*) UI=en ;;
+  *)
+    _loc=${LC_ALL:-}; [ -n "$_loc" ] || _loc=${LC_MESSAGES:-}; [ -n "$_loc" ] || _loc=${LANG:-}
+    case "$_loc" in ko*) UI=ko ;; *) UI=en ;; esac ;;
+esac
+export SHELTIE_LANG=$UI  # 서버(pair·codex-trust 등)가 같은 언어로 말하게 한다
+t() { if [ "$UI" = ko ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
 # herdr-core 고정 버전. 바꾸면 server/sheltie.py HC_TESTED_VERSIONS도 같이, 실측 근거를 docs/plans/standalone-runner.md에 적는다.
 HC_PIN_VERSION="0.1.21"
 HC_SHA_MACOS_AARCH64="1ab38dd9270f63a8f794d6d60e8702eb0d1c85a72bda85d735e5eea43f05ffed"
@@ -35,7 +47,7 @@ HC_MIRROR_URL="https://github.com/hyperfocuslab/sheltie/releases/download/hc-$HC
 # 같은 곳의 manifest.json 해시와 맞아야 설치한다. 저장소 이름이 바뀌면 이 한 줄만 고친다.
 DEFAULT_SRC="https://github.com/hyperfocuslab/sheltie/releases/latest/download/sheltie.py"
 LABEL="${SHELTIE_LABEL:-com.hyperfocuslab.sheltie}"
-case "$LABEL" in *[!A-Za-z0-9.-]*|"") printf '%s\n' "SHELTIE_LABEL은 영문·숫자·점·하이픈만: $LABEL" >&2; exit 2 ;; esac
+case "$LABEL" in *[!A-Za-z0-9.-]*|"") printf '%s\n' "$(t "SHELTIE_LABEL은 영문·숫자·점·하이픈만: $LABEL" "SHELTIE_LABEL may contain only letters, digits, dots and hyphens: $LABEL")" >&2; exit 2 ;; esac
 # 서버 자동 업데이트(--update) 결과 파일(설정 폴더). server/sheltie.py UPDATE_STATUS_FILE과 같다(테스트가 비교).
 UPDATE_STATUS_NAME="update_status.json"
 DATA_DIR="$HOME/.local/share/sheltie"
@@ -82,7 +94,7 @@ for a in "$@"; do
     --no-wrap-claude) NOWRAP=1 ;;
     --update) MODE=update ;;
     -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
-    *) echo "알 수 없는 옵션: $a (--dry-run, --uninstall, --no-hooks, --with-hc, --no-auto-update, --no-wrap-claude, --update)" >&2; exit 2 ;;
+    *) echo "$(t "알 수 없는 옵션: $a (--dry-run, --uninstall, --no-hooks, --with-hc, --no-auto-update, --no-wrap-claude, --update)" "Unknown option: $a (--dry-run, --uninstall, --no-hooks, --with-hc, --no-auto-update, --no-wrap-claude, --update)")" >&2; exit 2 ;;
   esac
 done
 [ "${SHELTIE_WITH_HC:-}" != 1 ] || WITHHC=1
@@ -99,8 +111,8 @@ run() {
 PORT=${SHELTIE_PORT:-}
 case "$PORT" in
   "") ;;
-  *[!0-9]*) die 2 "SHELTIE_PORT는 숫자여야 한다: $PORT" ;;
-  *) if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then die 2 "포트 범위는 1~65535: $PORT"; fi ;;
+  *[!0-9]*) die 2 "$(t "SHELTIE_PORT는 숫자여야 한다: $PORT" "SHELTIE_PORT must be a number: $PORT")" ;;
+  *) if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then die 2 "$(t "포트 범위는 1~65535: $PORT" "Port must be between 1 and 65535: $PORT")"; fi ;;
 esac
 
 find_tailscale() {
@@ -130,7 +142,7 @@ old_installed() { [ -e "$OLD_PLIST" ] || [ -e "$OLD_SYS_PLIST" ] || [ -d "$OLD_D
 old_service_down() {
   run launchctl bootout "gui/$UID_N/$OLD_LABEL" 2>/dev/null || true
   run rm -f "$OLD_PLIST" "$OLD_DATA_DIR/$OLD_LABEL.plist"
-  [ ! -e "$OLD_SYS_PLIST" ] || say "이전 설치의 시스템 plist가 남아 있다. 지우려면: sudo rm '$OLD_SYS_PLIST'"
+  [ ! -e "$OLD_SYS_PLIST" ] || say "$(t "이전 설치의 시스템 plist가 남아 있다. 지우려면: sudo rm '$OLD_SYS_PLIST'" "An old system plist from a previous install is still there. To remove it: sudo rm '$OLD_SYS_PLIST'")"
 }
 
 # 설정 폴더 안을 가리키는 절대·~ 경로(apns_key_path 등)를 새 폴더로 고친다.
@@ -169,7 +181,7 @@ if n != c:
 # 이전 설정 폴더가 링크면 옮길 수 없다. 새 위치에 새 토큰을 만들면 연결이 끊기므로 아무것도 바꾸기 전에 멈춘다.
 old_check_link() {
   if [ -L "$OLD_CONFIG_DIR" ] && [ ! -e "$CONFIG_DIR" ] && [ ! -L "$CONFIG_DIR" ]; then
-    die 1 "$OLD_CONFIG_DIR 가 링크다. 링크 대상 폴더를 $CONFIG_DIR 로 옮기거나 $CONFIG_DIR 링크를 새로 만든 뒤 다시 실행해라."
+    die 1 "$(t "$OLD_CONFIG_DIR 가 링크다. 링크 대상 폴더를 $CONFIG_DIR 로 옮기거나 $CONFIG_DIR 링크를 새로 만든 뒤 다시 실행해라." "$OLD_CONFIG_DIR is a symlink. Move the folder it points to into $CONFIG_DIR, or create a new $CONFIG_DIR symlink, then run this again.")"
   fi
 }
 
@@ -184,22 +196,22 @@ old_service_restore() {
 # 못 옮기면 이전 서비스를 되살리고 멈춘다. 이전 파일 삭제는 health 확인 뒤(old_cleanup).
 old_stop_and_move() {
   if old_installed; then
-    say "이전 설치를 찾았다. 서비스를 내리고 새 위치로 옮긴다."
+    say "$(t "이전 설치를 찾았다. 서비스를 내리고 새 위치로 옮긴다." "Found a previous install. Stopping its service and moving it to the new location.")"
     run launchctl bootout "gui/$UID_N/$OLD_LABEL" 2>/dev/null || true
   fi
   if [ -d "$OLD_CONFIG_DIR" ] && [ ! -L "$OLD_CONFIG_DIR" ]; then
     if [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
-      say "경고: $CONFIG_DIR 이 이미 있어 이전 설정($OLD_CONFIG_DIR)은 옮기지 않고 그대로 둔다."
+      say "$(t "경고: $CONFIG_DIR 이 이미 있어 이전 설정($OLD_CONFIG_DIR)은 옮기지 않고 그대로 둔다." "Warning: $CONFIG_DIR already exists, so the old config ($OLD_CONFIG_DIR) was not moved and is left as it is.")"
     elif [ "$DRY" = 1 ]; then
-      say "+ mv $OLD_CONFIG_DIR $CONFIG_DIR (안의 경로도 새 폴더로)"
+      say "$(t "+ mv $OLD_CONFIG_DIR $CONFIG_DIR (안의 경로도 새 폴더로)" "+ mv $OLD_CONFIG_DIR $CONFIG_DIR (paths inside are updated too)")"
     else
       if ! { mkdir -p "$(dirname "$CONFIG_DIR")" && mv "$OLD_CONFIG_DIR" "$CONFIG_DIR"; }; then
         old_service_restore
-        die 1 "이전 설정 폴더를 옮기지 못했다: $OLD_CONFIG_DIR -> $CONFIG_DIR. 아무것도 지우지 않았다. 권한을 확인하고 다시 실행해라."
+        die 1 "$(t "이전 설정 폴더를 옮기지 못했다: $OLD_CONFIG_DIR -> $CONFIG_DIR. 아무것도 지우지 않았다. 권한을 확인하고 다시 실행해라." "Could not move the old config folder: $OLD_CONFIG_DIR -> $CONFIG_DIR. Nothing was deleted. Check the permissions and run this again.")"
       fi
       [ ! -f "$CONFIG" ] || "$PYTHON" -c "$FIXPATHS_PY" "$CONFIG" "$OLD_CONFIG_DIR" "$CONFIG_DIR" \
-        || die 1 "설정 폴더는 옮겼지만 안의 경로를 고치지 못했다: $CONFIG (apns_key_path 등을 $CONFIG_DIR 로 직접 고쳐라)"
-      say "설정을 옮겼다: $OLD_CONFIG_DIR -> $CONFIG_DIR"
+        || die 1 "$(t "설정 폴더는 옮겼지만 안의 경로를 고치지 못했다: $CONFIG (apns_key_path 등을 $CONFIG_DIR 로 직접 고쳐라)" "The config folder was moved but the paths inside could not be updated: $CONFIG (change apns_key_path etc. to $CONFIG_DIR by hand)")"
+      say "$(t "설정을 옮겼다: $OLD_CONFIG_DIR -> $CONFIG_DIR" "Config moved: $OLD_CONFIG_DIR -> $CONFIG_DIR")"
     fi
   fi
 }
@@ -215,7 +227,7 @@ old_cleanup() {
       [ ! -f "$_f" ] || ! grep -F "$OLD_SERVER_NAME" "$_f" >/dev/null 2>&1 || _left="${_left:+$_left, }$_f"
     done
     if [ -n "$_left" ] && [ -d "$OLD_DATA_DIR" ]; then
-      say "경고: 훅이 아직 이전 서버 파일을 부른다($_left). $OLD_DATA_DIR 은 지우지 않았다. 훅과 함께 'sh install.sh'를 다시 실행하거나 그 파일에서 '$OLD_SERVER_NAME' hook 항목을 지워라." >&2
+      say "$(t "경고: 훅이 아직 이전 서버 파일을 부른다($_left). $OLD_DATA_DIR 은 지우지 않았다. 훅과 함께 'sh install.sh'를 다시 실행하거나 그 파일에서 '$OLD_SERVER_NAME' hook 항목을 지워라." "Warning: hooks still call the old server file ($_left). $OLD_DATA_DIR was not deleted. Run 'sh install.sh' again, or remove the '$OLD_SERVER_NAME' hook entries from those files.")" >&2
     else
       run rm -rf "$OLD_DATA_DIR"
     fi
@@ -666,18 +678,18 @@ hooks_apply() {
     esac
     # agy는 첫 실행 전엔 ~/.gemini가 없다: agy 명령이 있으면 등록한다(설치 순서와 상관없이 붙게).
     if [ ! -d "$_dir" ] && ! { [ "$_t" = agy ] && [ "$_act" = install ] && { command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ]; }; }; then
-      say "($_t: $_dir 없음, 훅 건너뜀)"; continue
+      say "$(t "($_t: $_dir 없음, 훅 건너뜀)" "($_t: $_dir not found, hooks skipped)")"; continue
     fi
     _res=$("$_py" -c "$HOOKS_PY" "$_act" "$_t" "$_file" "$_py" "$SERVER" posix $_dryarg 2>/dev/null) || _res=error
     _pre=""; [ "$DRY" != 1 ] || _pre="(dry-run) "
     case "$_res" in
-      added) say "${_pre}$_t 훅 등록: $_file" ;;
-      updated) say "${_pre}$_t 훅 갱신: $_file" ;;
-      unchanged) say "$_t 훅이 이미 등록돼 있다: $_file" ;;
-      removed) say "${_pre}$_t 훅 해제: $_file (백업 $_file.sheltie-bak 은 남긴다)" ;;
-      absent) say "$_t: 우리 훅이 없다($_file)" ;;
-      broken) say "경고: $_file 이 올바른 JSON이 아니라 건드리지 않았다. 고친 뒤 다시 실행해라." >&2 ;;
-      *) say "경고: $_t 훅 처리에 실패했다($_file). 설치는 계속한다." >&2 ;;
+      added) say "$(t "${_pre}$_t 훅 등록: $_file" "${_pre}$_t hook added: $_file")" ;;
+      updated) say "$(t "${_pre}$_t 훅 갱신: $_file" "${_pre}$_t hook updated: $_file")" ;;
+      unchanged) say "$(t "$_t 훅이 이미 등록돼 있다: $_file" "$_t hook is already registered: $_file")" ;;
+      removed) say "$(t "${_pre}$_t 훅 해제: $_file (백업 $_file.sheltie-bak 은 남긴다)" "${_pre}$_t hook removed: $_file (backup $_file.sheltie-bak is kept)")" ;;
+      absent) say "$(t "$_t: 우리 훅이 없다($_file)" "$_t: no Sheltie hook found ($_file)")" ;;
+      broken) say "$(t "경고: $_file 이 올바른 JSON이 아니라 건드리지 않았다. 고친 뒤 다시 실행해라." "Warning: $_file is not valid JSON, so it was left alone. Fix it and run this again.")" >&2 ;;
+      *) say "$(t "경고: $_t 훅 처리에 실패했다($_file). 설치는 계속한다." "Warning: could not process the $_t hook ($_file). Continuing the install.")" >&2 ;;
     esac
     case "$_t:$_act:$_res" in codex:install:added|codex:install:updated|codex:install:unchanged) _cxhooks=1 ;; esac
   done
@@ -688,11 +700,11 @@ hooks_apply() {
 # codex_trust <python>: Codex는 config.toml에 신뢰가 기록된 훅만 돌린다. 설치(동의) = 신뢰로 보고, 서버의
 # codex-trust가 codex app-server에 물어 우리 훅만 신뢰로 기록한다(다른 훅은 건드리지 않는다). 실패해도 설치는 계속한다.
 codex_trust() {
-  if [ "$DRY" = 1 ]; then say "(dry-run) Codex에 Sheltie 훅 신뢰 등록(codex app-server)"; return 0; fi
+  if [ "$DRY" = 1 ]; then say "$(t "(dry-run) Codex에 Sheltie 훅 신뢰 등록(codex app-server)" "(dry-run) trust the Sheltie hooks in Codex (codex app-server)")"; return 0; fi
   if _ctout=$("$1" "$SERVER" codex-trust 2>&1); then
     if [ -n "$_ctout" ]; then say "$(printf '%s' "$_ctout" | tail -n 1)"; fi
   else
-    say "경고: Codex에 Sheltie 훅 신뢰를 등록하지 못했다($(printf '%s' "$_ctout" | tail -n 1)). Codex CLI에서 /hooks, Codex 앱은 설정의 훅 화면에서 Sheltie 훅을 승인해라." >&2
+    say "$(t "경고: Codex에 Sheltie 훅 신뢰를 등록하지 못했다($(printf '%s' "$_ctout" | tail -n 1)). Codex CLI에서 /hooks, Codex 앱은 설정의 훅 화면에서 Sheltie 훅을 승인해라." "Warning: could not register trust for the Sheltie hooks in Codex ($(printf '%s' "$_ctout" | tail -n 1)). Approve them with /hooks in the Codex CLI, or on the hooks screen in the Codex app settings.")" >&2
   fi
   return 0
 }
@@ -702,21 +714,21 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 install_command() {
   if [ -e "$CMD_PATH" ] || [ -L "$CMD_PATH" ]; then
     if ! { [ -f "$CMD_PATH" ] && grep -F "$CMD_MARK" "$CMD_PATH" >/dev/null 2>&1; }; then
-      say "$CMD_PATH 가 이미 있고 Sheltie가 만든 파일이 아니라 건드리지 않았다. sheltie 명령은 만들지 않았다."
+      say "$(t "$CMD_PATH 가 이미 있고 Sheltie가 만든 파일이 아니라 건드리지 않았다. sheltie 명령은 만들지 않았다." "$CMD_PATH already exists and was not made by Sheltie, so it was left alone. The sheltie command was not created.")"
       return 0
     fi
   fi
-  if [ "$DRY" = 1 ]; then say "+ $CMD_PATH 작성(sheltie run <에이전트>)"; return 0; fi
-  mkdir -p "$CMD_DIR" || { say "$CMD_DIR 를 만들지 못해 sheltie 명령은 건너뛴다."; return 0; }
-  _ctmp=$(mktemp "$CMD_DIR/.sheltie.XXXXXX") || { say "sheltie 명령 파일을 만들지 못했다."; return 0; }
+  if [ "$DRY" = 1 ]; then say "$(t "+ $CMD_PATH 작성(sheltie run <에이전트>)" "+ write $CMD_PATH (sheltie run <agent>)")"; return 0; fi
+  mkdir -p "$CMD_DIR" || { say "$(t "$CMD_DIR 를 만들지 못해 sheltie 명령은 건너뛴다." "Could not create $CMD_DIR, so the sheltie command is skipped.")"; return 0; }
+  _ctmp=$(mktemp "$CMD_DIR/.sheltie.XXXXXX") || { say "$(t "sheltie 명령 파일을 만들지 못했다." "Could not create the sheltie command file.")"; return 0; }
   {
     printf '#!/bin/sh\n%s Sheltie 설치기가 만들고 해제 때 지운다\n' "$CMD_MARK"
     printf 'exec %s %s "$@"\n' "$(sq "$PYTHON")" "$(sq "$SERVER")"
   } > "$_ctmp" && chmod 0755 "$_ctmp" && mv -f "$_ctmp" "$CMD_PATH" \
-    || { rm -f "$_ctmp"; say "sheltie 명령을 만들지 못했다."; return 0; }
+    || { rm -f "$_ctmp"; say "$(t "sheltie 명령을 만들지 못했다." "Could not create the sheltie command.")"; return 0; }
   case ":$PATH:" in
     *":$CMD_DIR:"*) ;;
-    *) say "$CMD_DIR 가 PATH에 없다. 터미널에서 sheltie 명령을 쓰려면 한 번 실행해라: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
+    *) say "$(t "$CMD_DIR 가 PATH에 없다. 터미널에서 sheltie 명령을 쓰려면 한 번 실행해라: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" "$CMD_DIR is not in your PATH. To use the sheltie command in a terminal, run once: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc")" ;;
   esac
 }
 # claude 셸 함수(~/.zshrc 등). 터미널에서 평소처럼 `claude`만 쳐도 `sheltie run claude`로 떠서 폰에서 글 보내기·화면 보기까지 된다.
@@ -758,13 +770,14 @@ WRAPEOF
 # 대상: ~/.zshrc(install은 없으면 만든다), ~/.bashrc·~/.bash_profile(있을 때만).
 wrap_rc() {
   _wb=$(wrap_block)
-  HR_BLOCK=$_wb HR_BEGIN=$WRAP_BEGIN HR_END=$WRAP_END HR_DRY=$DRY "$2" -c '
+  HR_UI=$UI HR_BLOCK=$_wb HR_BEGIN=$WRAP_BEGIN HR_END=$WRAP_END HR_DRY=$DRY "$2" -c '
 import os, shutil, sys, tempfile
 action = sys.argv[1]
 home = os.environ["HOME"]
 block = os.environ["HR_BLOCK"].encode("utf-8")
 begin, end = os.environ["HR_BEGIN"].encode("utf-8"), os.environ["HR_END"].encode("utf-8")
 dry = os.environ["HR_DRY"] == "1"
+ko = os.environ.get("HR_UI") == "ko"
 rc = 0
 for name in (".zshrc", ".bashrc", ".bash_profile"):
     p = os.path.join(home, name)
@@ -774,7 +787,7 @@ for name in (".zshrc", ".bashrc", ".bash_profile"):
         except OSError:
             has = False
         if action == "install" or has:
-            print("%s 는 심볼릭 링크라 건드리지 않았다. claude 셸 함수는 직접 넣어라(내용은 install.sh의 wrap_block)." % p)
+            print(("%s 는 심볼릭 링크라 건드리지 않았다. claude 셸 함수는 직접 넣어라(내용은 install.sh의 wrap_block)." if ko else "%s is a symlink, so it was left alone. Add the claude shell function yourself (its text is wrap_block in install.sh).") % p)
         continue
     exists = os.path.isfile(p)
     if not exists and not (action == "install" and name == ".zshrc"):
@@ -782,7 +795,7 @@ for name in (".zshrc", ".bashrc", ".bash_profile"):
     try:
         data = open(p, "rb").read() if exists else b""
     except OSError as e:
-        print("경고: %s 를 읽지 못했다(%s)." % (p, e), file=sys.stderr); rc = 1; continue
+        print(("경고: %s 를 읽지 못했다(%s)." if ko else "Warning: could not read %s (%s).") % (p, e), file=sys.stderr); rc = 1; continue
     lines = data.split(b"\n")
     out, i, placed, bad = [], 0, False, False
     while i < len(lines):
@@ -805,7 +818,7 @@ for name in (".zshrc", ".bashrc", ".bash_profile"):
         out.append(ln)
         i += 1
     if bad:
-        print("경고: %s 에 시작 표시만 있고 끝 표시가 없어 건드리지 않았다." % p, file=sys.stderr); rc = 1; continue
+        print(("경고: %s 에 시작 표시만 있고 끝 표시가 없어 건드리지 않았다." if ko else "Warning: %s has a start marker but no end marker, so it was left alone.") % p, file=sys.stderr); rc = 1; continue
     if action == "install" and not placed:
         if out and out[-1] == b"":
             out.pop()
@@ -817,7 +830,7 @@ for name in (".zshrc", ".bashrc", ".bash_profile"):
     if new == data:
         continue
     if dry:
-        print("+ %s %s claude 셸 함수 블록" % (p, "에 넣기:" if action == "install" else "에서 지우기:"))
+        print(("+ %s %s claude 셸 함수 블록" % (p, "에 넣기:" if action == "install" else "에서 지우기:")) if ko else ("+ %s: %s the claude shell function block" % (p, "add" if action == "install" else "remove")))
         continue
     try:
         fd, tmp = tempfile.mkstemp(prefix="." + name + ".", dir=home)
@@ -836,10 +849,10 @@ for name in (".zshrc", ".bashrc", ".bash_profile"):
                 pass
             raise
     except OSError as e:
-        print("경고: %s 를 고치지 못했다(%s)." % (p, e), file=sys.stderr); rc = 1; continue
-    print("%s 에 claude 셸 함수를 %s." % (p, "넣었다" if action == "install" else "지웠다"))
+        print(("경고: %s 를 고치지 못했다(%s)." if ko else "Warning: could not update %s (%s).") % (p, e), file=sys.stderr); rc = 1; continue
+    print(("%s 에 claude 셸 함수를 %s." % (p, "넣었다" if action == "install" else "지웠다")) if ko else ("%s: claude shell function %s." % (p, "added" if action == "install" else "removed")))
 sys.exit(rc)
-' "$1" || say "경고: 셸 설정(claude 함수) 처리에 실패했다. 설치는 계속한다." >&2
+' "$1" || say "$(t "경고: 셸 설정(claude 함수) 처리에 실패했다. 설치는 계속한다." "Warning: could not update the shell config (claude function). Continuing the install.")" >&2
 }
 # 감쌀지 정한다: --no-wrap-claude → 아니오(설정에 남김), 설정 wrap_claude가 false → 아니오, 터미널이 있으면 묻고(기본 Y), 없으면 예.
 # curl | sh에서는 stdin이 파이프라 /dev/tty에서 읽는다. dry-run은 묻지 않고 예로 본다.
@@ -851,7 +864,7 @@ wrap_decide() { # 결과는 WRAP(1/0/2)과 WRAP_SAVE(1이면 설정에 false를 
   if [ -z "${HC:-}" ]; then WRAP=2; return 0; fi
   [ "$DRY" != 1 ] || return 0
   if ( : </dev/tty ) 2>/dev/null; then
-    printf 'claude를 Sheltie로 감쌀까요? 폰에서 글 보내기·화면 보기까지 됩니다 [Y/n] ' >/dev/tty
+    printf '%s' "$(t "claude를 Sheltie로 감쌀까요? 폰에서 글 보내기·화면 보기까지 됩니다 [Y/n] " "Wrap claude with Sheltie? This lets you send text and view the screen from your phone [Y/n] ")" >/dev/tty
     _wa=""
     read -r _wa </dev/tty || _wa=""
     case "$_wa" in
@@ -870,7 +883,7 @@ fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(c, f, indent=2)
 os.replace(tmp, p)
-' || say "경고: 설정에 wrap_claude를 남기지 못했다($CONFIG)." >&2
+' || say "$(t "경고: 설정에 wrap_claude를 남기지 못했다($CONFIG)." "Warning: could not save wrap_claude in the config ($CONFIG).")" >&2
 }
 wrap_main() { # 설치 단계: 정하고, 넣거나 지운다
   wrap_decide
@@ -936,27 +949,27 @@ launchd_up() { # <plist>: bootstrap. 실패하면 1초 간격으로 모두 3번
 
 if [ "$MODE" = uninstall ]; then
   [ -n "$PORT" ] || PORT=$(config_port)
-  run launchctl bootout "gui/$UID_N/$LABEL" 2>/dev/null || say "(실행 중인 서비스가 없다)"
+  run launchctl bootout "gui/$UID_N/$LABEL" 2>/dev/null || say "$(t "(실행 중인 서비스가 없다)" "(no running service)")"
   run rm -f "$PLIST" "$PLIST_COPY"
   ! old_installed || old_service_down
   if [ "${SHELTIE_SKIP_TAILSCALE:-}" != 1 ] && TS=$(find_tailscale); then
-    run "$TS" serve "--https=$PORT" off || say "tailscale serve 해제 실패(이미 없을 수 있다)"
+    run "$TS" serve "--https=$PORT" off || say "$(t "tailscale serve 해제 실패(이미 없을 수 있다)" "tailscale serve could not be turned off (it may already be off)")"
   fi
   if [ -f "$CMD_PATH" ] && grep -F "$CMD_MARK" "$CMD_PATH" >/dev/null 2>&1; then run rm -f "$CMD_PATH"; fi
   if UPY2=$(command -v python3 2>/dev/null) && [ -n "$UPY2" ]; then wrap_rc remove "$UPY2"
-  else say "python3가 없어 셸 설정의 claude 함수는 그대로다. ~/.zshrc 등에서 '$WRAP_BEGIN' ~ '$WRAP_END' 줄 사이를 직접 지워라."; fi
-  [ ! -e "$SYS_PLIST" ] || say "/Library/LaunchAgents에도 설치돼 있다. 지우려면: sudo rm $SYS_PLIST"
+  else say "$(t "python3가 없어 셸 설정의 claude 함수는 그대로다. ~/.zshrc 등에서 '$WRAP_BEGIN' ~ '$WRAP_END' 줄 사이를 직접 지워라." "python3 not found, so the claude shell function was left in place. Delete the lines between '$WRAP_BEGIN' and '$WRAP_END' in ~/.zshrc etc. by hand.")"; fi
+  [ ! -e "$SYS_PLIST" ] || say "$(t "/Library/LaunchAgents에도 설치돼 있다. 지우려면: sudo rm $SYS_PLIST" "It is also installed in /Library/LaunchAgents. To remove it: sudo rm $SYS_PLIST")"
   if [ "$NOHOOKS" != 1 ]; then
     if UPY=$(command -v python3 2>/dev/null) && [ -n "$UPY" ]; then hooks_apply uninstall "$UPY"
-    else say "python3가 없어 에이전트 훅은 그대로다. ~/.claude/settings.json, ~/.codex/hooks.json, ~/.qwen/settings.json 에서 'sheltie.py' hook 항목을, ~/.gemini/config/hooks.json 에서 \"sheltie\" 항목을, $OPENCODE_DIR/plugins/sheltie.js 를 직접 지워라."; fi
+    else say "$(t "python3가 없어 에이전트 훅은 그대로다. ~/.claude/settings.json, ~/.codex/hooks.json, ~/.qwen/settings.json 에서 'sheltie.py' hook 항목을, ~/.gemini/config/hooks.json 에서 \"sheltie\" 항목을, $OPENCODE_DIR/plugins/sheltie.js 를 직접 지워라." "python3 not found, so the agent hooks were left in place. Remove the 'sheltie.py' hook entries from ~/.claude/settings.json, ~/.codex/hooks.json and ~/.qwen/settings.json, the \"sheltie\" entry from ~/.gemini/config/hooks.json, and $OPENCODE_DIR/plugins/sheltie.js by hand.")"; fi
   fi
   _kept=$CONFIG_DIR; [ -d "$_kept" ] || [ ! -d "$OLD_CONFIG_DIR" ] || _kept=$OLD_CONFIG_DIR
-  say "해제 완료. 설정과 토큰은 남겼다: $_kept (지우려면 직접 삭제)"
+  say "$(t "해제 완료. 설정과 토큰은 남겼다: $_kept (지우려면 직접 삭제)" "Uninstalled. Config and token were kept: $_kept (delete it yourself to remove them)")"
   exit 0
 fi
 
 # ---- 1. 점검
-[ "$(uname -s)" = Darwin ] || die 1 "macOS에서만 설치할 수 있다."
+[ "$(uname -s)" = Darwin ] || die 1 "$(t "macOS에서만 설치할 수 있다." "This installer only runs on macOS.")"
 
 # 서비스 plist의 파이썬(ProgramArguments 첫 칸). 업데이트는 지금 서비스가 쓰는 파이썬을 그대로 쓴다.
 service_python() {
@@ -970,9 +983,9 @@ service_python() {
 PYTHON=""
 [ "$MODE" != update ] || PYTHON=$(service_python)
 [ -n "$PYTHON" ] || PYTHON=$(command -v python3 2>/dev/null || true)
-[ -n "$PYTHON" ] || die 1 "python3가 없다. 터미널에서 'xcode-select --install'로 개발자 도구를 설치한 뒤 다시 실행해라."
+[ -n "$PYTHON" ] || die 1 "$(t "python3가 없다. 터미널에서 'xcode-select --install'로 개발자 도구를 설치한 뒤 다시 실행해라." "python3 not found. Install the developer tools with 'xcode-select --install' in a terminal, then run this again.")"
 "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-  || die 1 "python3가 3.9보다 낮다($PYTHON). 'xcode-select --install' 또는 'brew install python'으로 새 버전을 설치해라."
+  || die 1 "$(t "python3가 3.9보다 낮다($PYTHON). 'xcode-select --install' 또는 'brew install python'으로 새 버전을 설치해라." "python3 is older than 3.9 ($PYTHON). Install a newer version with 'xcode-select --install' or 'brew install python'.")"
 
 # ---- 서버 자동 업데이트(--update). 서버가 받은 새 서버 파일(SHELTIE_SRC)로 바꾸고 다시 시작한다.
 # 설정·토큰·기기 파일은 읽기만 한다. tailscale·hc 설치·QR은 건너뛴다. 새 버전이 정해진 시간 안에 답하지 않으면 되돌린다.
@@ -989,7 +1002,7 @@ with os.fdopen(fd, "w") as f:
                "reason": os.environ["HR_REASON"], "transient": os.environ["HR_TRANSIENT"] == "1",
                "time": int(time.time())}, f)
 os.replace(tmp, p)
-' || say "경고: 업데이트 결과를 남기지 못했다: $CONFIG_DIR/$UPDATE_STATUS_NAME" >&2
+' || say "$(t "경고: 업데이트 결과를 남기지 못했다: $CONFIG_DIR/$UPDATE_STATUS_NAME" "Warning: could not write the update result: $CONFIG_DIR/$UPDATE_STATUS_NAME")" >&2
 }
 WEB_DIR="$DATA_DIR/web"
 WEB_SET=0   # 이번 업데이트가 웹 화면 파일을 바꿨다(되돌릴 때 같이 되돌린다)
@@ -997,7 +1010,7 @@ HAD_WEB=0   # 바꾸기 전에 web/이 있었다(있었으면 web.prev로 남아
 web_rollback() { # 업데이트가 바꾼 웹 화면 파일을 이전 것으로(없었으면 지운다)
   [ "$WEB_SET" = 1 ] || return 0
   if [ "$HAD_WEB" = 1 ] && [ -d "$WEB_DIR.prev" ]; then
-    rm -rf "$WEB_DIR" && mv "$WEB_DIR.prev" "$WEB_DIR" || say "경고: 이전 웹 화면 파일을 되돌리지 못했다: $WEB_DIR.prev" >&2
+    rm -rf "$WEB_DIR" && mv "$WEB_DIR.prev" "$WEB_DIR" || say "$(t "경고: 이전 웹 화면 파일을 되돌리지 못했다: $WEB_DIR.prev" "Warning: could not restore the previous web files: $WEB_DIR.prev")" >&2
   elif [ "$HAD_WEB" = 0 ]; then
     rm -rf "$WEB_DIR" "$WEB_DIR.prev"
   fi
@@ -1005,7 +1018,7 @@ web_rollback() { # 업데이트가 바꾼 웹 화면 파일을 이전 것으로(
 }
 update_fail() { # <이유> [permanent]: 서버를 건드리기 전 실패. permanent(릴리스가 잘못됨)가 아니면 일시적 실패다
   web_rollback
-  say "업데이트 중단: $1" >&2
+  say "$(t "업데이트 중단: $1" "Update stopped: $1")" >&2
   _tr=1; [ "${2:-}" != permanent ] || _tr=0
   [ ! -d "$CONFIG_DIR" ] || update_status failed "${NEWV:-}" "${OLDV:-}" "$1" "$_tr"
   exit 1
@@ -1053,7 +1066,7 @@ update_restart() {
     launchd_up "$PLIST" && return 0
     if launchd_loaded; then launchctl kickstart -k "gui/$UID_N/$LABEL"; return; fi
     if [ -n "${2:-}" ] && [ -f "$2" ]; then
-      say "경고: 새 plist로 서비스를 올리지 못해 이전 plist로 올린다." >&2
+      say "$(t "경고: 새 plist로 서비스를 올리지 못해 이전 plist로 올린다." "Warning: could not start the service with the new plist, using the previous one.")" >&2
       mv -f "$2" "$PLIST" && cp "$PLIST" "$PLIST_COPY"
       launchd_up "$PLIST"
       return
@@ -1065,14 +1078,14 @@ update_restart() {
 update_main() {
   T0=$(date +%s)
   NEWV=""; OLDV=""
-  [ -f "$CONFIG" ] || update_fail "설정이 없다: $CONFIG"
-  [ -f "$SERVER" ] || update_fail "설치된 서버 파일이 없다: $SERVER"
+  [ -f "$CONFIG" ] || update_fail "$(t "설정이 없다: $CONFIG" "No config found: $CONFIG")"
+  [ -f "$SERVER" ] || update_fail "$(t "설치된 서버 파일이 없다: $SERVER" "No installed server file: $SERVER")"
   SRC=${SHELTIE_SRC:-}
-  [ -n "$SRC" ] && [ -f "$SRC" ] || update_fail "새 서버 파일이 없다: ${SRC:-(SHELTIE_SRC 없음)}"
+  [ -n "$SRC" ] && [ -f "$SRC" ] || update_fail "$(t "새 서버 파일이 없다: ${SRC:-(SHELTIE_SRC 없음)}" "No new server file: ${SRC:-(SHELTIE_SRC not set)}")"
   "$PYTHON" -c 'import sys; compile(open(sys.argv[1], encoding="utf-8-sig").read(), sys.argv[1], "exec")' "$SRC" \
-    || update_fail "새 서버 파일이 올바른 파이썬이 아니다: $SRC" permanent
+    || update_fail "$(t "새 서버 파일이 올바른 파이썬이 아니다: $SRC" "The new server file is not valid Python: $SRC")" permanent
   NEWV=$(server_version_of "$SRC")
-  [ -n "$NEWV" ] || update_fail "새 서버 파일에 SERVER_VERSION이 없다: $SRC" permanent
+  [ -n "$NEWV" ] || update_fail "$(t "새 서버 파일에 SERVER_VERSION이 없다: $SRC" "The new server file has no SERVER_VERSION: $SRC")" permanent
   OLDV=$(server_version_of "$SERVER")
   # 버전은 올라가기만 한다(서버도 확인하지만 설치기도 거꾸로 가지 않는다).
   HR_NEW=$NEWV HR_OLD=$OLDV "$PYTHON" -c '
@@ -1081,34 +1094,34 @@ rx = re.compile(r"^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})
 n, o = rx.match(os.environ["HR_NEW"]), rx.match(os.environ["HR_OLD"])
 sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups())) > tuple(map(int, o.groups()))))
          else 1)
-' || update_fail "버전이 올라가지 않는다(${OLDV:-?} -> $NEWV)" permanent
+' || update_fail "$(t "버전이 올라가지 않는다(${OLDV:-?} -> $NEWV)" "The version does not go up (${OLDV:-?} -> $NEWV)")" permanent
   PORT=$(config_port)
   TOKEN=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$CONFIG" 2>/dev/null) \
-    || update_fail "설정에서 토큰을 읽지 못했다: $CONFIG"
+    || update_fail "$(t "설정에서 토큰을 읽지 못했다: $CONFIG" "Could not read the token from the config: $CONFIG")"
   HC=$(config_value hc_path)
   WAIT=${SHELTIE_UPDATE_WAIT:-120}
   case "$WAIT" in ""|*[!0-9]*) WAIT=120 ;; esac
   SYS_INSTALLED=0
   [ ! -e "$SYS_PLIST" ] || SYS_INSTALLED=1
-  say "Sheltie 서버 업데이트: ${OLDV:-?} -> $NEWV"
+  say "$(t "Sheltie 서버 업데이트: ${OLDV:-?} -> $NEWV" "Sheltie server update: ${OLDV:-?} -> $NEWV")"
   # 웹 화면 파일: 서버가 받아 해시를 확인한 폴더(SHELTIE_WEB). 없으면(웹 파일을 모르는 예전 서버가 띄움) 새 서버 파일이
   # 릴리스 매니페스트의 서명·버전·해시를 확인해 직접 받는다. 실패하면 웹 화면만 이전대로 두고 서버 업데이트는 계속한다.
   _wsrc=${SHELTIE_WEB:-}
   _wman=$(config_value update_url); [ -n "$_wman" ] || _wman="${DEFAULT_SRC%/*}/manifest.json"
   if [ "$DRY" = 1 ]; then
-    if [ -n "$_wsrc" ]; then say "+ 웹 화면 파일 $_wsrc -> $WEB_DIR (이전 것은 $WEB_DIR.prev)"
-    else say "+ 웹 화면 파일 $_wman -> $WEB_DIR (서명 확인, 이전 것은 $WEB_DIR.prev)"; fi
-    say "+ $SERVER -> $SERVER.prev, $SRC -> $SERVER, 훅 다시 등록, 서비스 다시 시작, ${WAIT}초 안에 $NEWV 확인(아니면 되돌림)"
+    if [ -n "$_wsrc" ]; then say "$(t "+ 웹 화면 파일 $_wsrc -> $WEB_DIR (이전 것은 $WEB_DIR.prev)" "+ web files $_wsrc -> $WEB_DIR (previous ones go to $WEB_DIR.prev)")"
+    else say "$(t "+ 웹 화면 파일 $_wman -> $WEB_DIR (서명 확인, 이전 것은 $WEB_DIR.prev)" "+ web files $_wman -> $WEB_DIR (signature checked, previous ones go to $WEB_DIR.prev)")"; fi
+    say "$(t "+ $SERVER -> $SERVER.prev, $SRC -> $SERVER, 훅 다시 등록, 서비스 다시 시작, ${WAIT}초 안에 $NEWV 확인(아니면 되돌림)" "+ $SERVER -> $SERVER.prev, $SRC -> $SERVER, re-register hooks, restart the service, check for $NEWV within ${WAIT}s (roll back if not)")"
     exit 0
   fi
   # 지난 업데이트가 남긴 web.prev는 이번 업데이트 것이 아니다(서버가 되돌릴 때 잘못 쓰지 않게)
   rm -rf "$WEB_DIR.prev"
   [ ! -d "$WEB_DIR" ] || HAD_WEB=1
   if [ -n "$_wsrc" ]; then
-    [ -d "$_wsrc" ] || update_fail "받은 웹 화면 파일 폴더가 없다: $_wsrc"
+    [ -d "$_wsrc" ] || update_fail "$(t "받은 웹 화면 파일 폴더가 없다: $_wsrc" "The downloaded web files folder is missing: $_wsrc")"
     WEB_SET=1
     "$PYTHON" "$SRC" web-install --dir "$WEB_DIR" --from-dir "$_wsrc" --keep-prev \
-      || { WEB_SET=0; update_fail "웹 화면 파일을 두지 못했다: $WEB_DIR"; }
+      || { WEB_SET=0; update_fail "$(t "웹 화면 파일을 두지 못했다: $WEB_DIR" "Could not place the web files: $WEB_DIR")"; }
   else
     WEB_SET=1
     _wrc=0
@@ -1116,20 +1129,20 @@ sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups(
     case $_wrc in
       0) ;;
       3) WEB_SET=0 ;;
-      *) WEB_SET=0; say "경고: 웹 화면 파일을 받지 못해 이전대로 둔다(서버 업데이트는 계속)." >&2 ;;
+      *) WEB_SET=0; say "$(t "경고: 웹 화면 파일을 받지 못해 이전대로 둔다(서버 업데이트는 계속)." "Warning: could not download the web files, so the previous ones stay (the server update continues).")" >&2 ;;
     esac
   fi
   # 교체: 지금 서버는 .prev로 남기고, 새 파일은 같은 폴더 임시 파일에서 rename(반쯤 쓴 파일로 뜨지 않게)
-  cp -p "$SERVER" "$SERVER.prev" || update_fail "지금 서버를 보관하지 못했다: $SERVER.prev"
-  _utmp=$(mktemp "$DATA_DIR/sheltie.XXXXXX") || update_fail "임시 파일을 만들지 못했다: $DATA_DIR"
+  cp -p "$SERVER" "$SERVER.prev" || update_fail "$(t "지금 서버를 보관하지 못했다: $SERVER.prev" "Could not keep the current server: $SERVER.prev")"
+  _utmp=$(mktemp "$DATA_DIR/sheltie.XXXXXX") || update_fail "$(t "임시 파일을 만들지 못했다: $DATA_DIR" "Could not create a temporary file: $DATA_DIR")"
   if ! { cp "$SRC" "$_utmp" && chmod 0755 "$_utmp" && mv -f "$_utmp" "$SERVER"; }; then
     rm -f "$_utmp"
-    update_fail "새 서버 파일을 두지 못했다: $SERVER"
+    update_fail "$(t "새 서버 파일을 두지 못했다: $SERVER" "Could not place the new server file: $SERVER")"
   fi
   # 여기부터는 서버 파일이 바뀌었다. 어떤 명령이 실패해도(쓰기·디스크 오류) 중간에 끝나지 않고
   # 재시작·확인·되돌리기·결과 기록까지 간다.
   set +e
-  if [ "$NOHOOKS" = 1 ] || [ "$(config_value hooks)" = false ]; then say "(훅 등록 건너뜀)"; else hooks_apply install "$PYTHON"; fi
+  if [ "$NOHOOKS" = 1 ] || [ "$(config_value hooks)" = false ]; then say "$(t "(훅 등록 건너뜀)" "(hook registration skipped)")"; else hooks_apply install "$PYTHON"; fi
   install_command
   _mode=kick
   if [ "$SYS_INSTALLED" != 1 ]; then
@@ -1143,38 +1156,38 @@ sys.exit(0 if n and (not os.environ["HR_OLD"] or (o and tuple(map(int, n.groups(
       fi
     else
       rm -f "$PLIST.new"
-      say "경고: 새 plist를 만들지 못해 지금 plist로 다시 시작한다." >&2
+      say "$(t "경고: 새 plist를 만들지 못해 지금 plist로 다시 시작한다." "Warning: could not build the new plist, restarting with the current one.")" >&2
     fi
   fi
-  update_restart "$_mode" "$PLIST.prev" || say "경고: 서비스를 다시 시작하지 못했다($LABEL)." >&2
+  update_restart "$_mode" "$PLIST.prev" || say "$(t "경고: 서비스를 다시 시작하지 못했다($LABEL)." "Warning: could not restart the service ($LABEL).")" >&2
   if wait_version "$NEWV" "$WAIT"; then
     update_status ok "$NEWV" "$OLDV" "" 0
     rm -f "$PLIST.prev"
     # web.prev는 남긴다: 업데이트 뒤 감시 시간(1시간) 안에 새 서버가 뜨자마자 죽어 서버가 sheltie.py.prev로
     # 되돌리면(startup_guard) 웹 파일도 이것으로 되돌린다. 감시가 끝나면 서버가 지운다(settle).
-    say "업데이트 완료: $NEWV"
+    say "$(t "업데이트 완료: $NEWV" "Update done: $NEWV")"
     exit 0
   fi
   # 되돌리기: 이전 서버(와 plist)로. 결과를 먼저 남겨야 다시 뜬 이전 서버가 실패한 버전을 읽는다.
-  say "새 서버($NEWV)가 ${WAIT}초 안에 답하지 않아 이전 서버(${OLDV:-?})로 되돌린다." >&2
+  say "$(t "새 서버($NEWV)가 ${WAIT}초 안에 답하지 않아 이전 서버(${OLDV:-?})로 되돌린다." "The new server ($NEWV) did not answer within ${WAIT}s. Rolling back to the previous server (${OLDV:-?}).")" >&2
   _rtmp=$(mktemp "$DATA_DIR/sheltie.XXXXXX") && cp -p "$SERVER.prev" "$_rtmp" && mv -f "$_rtmp" "$SERVER" \
-    || say "경고: 이전 서버 파일을 되돌리지 못했다. 직접 복사해라: cp '$SERVER.prev' '$SERVER'" >&2
+    || say "$(t "경고: 이전 서버 파일을 되돌리지 못했다. 직접 복사해라: cp '$SERVER.prev' '$SERVER'" "Warning: could not restore the previous server file. Copy it back yourself: cp '$SERVER.prev' '$SERVER'")" >&2
   web_rollback
   if [ "$_mode" = reload ] && [ -f "$PLIST.prev" ]; then
     mv -f "$PLIST.prev" "$PLIST" && cp "$PLIST" "$PLIST_COPY"
   fi
-  update_status rolled_back "$NEWV" "$OLDV" "새 서버가 ${WAIT}초 안에 /api/health에 ${NEWV}로 답하지 않았다" 1
+  update_status rolled_back "$NEWV" "$OLDV" "$(t "새 서버가 ${WAIT}초 안에 /api/health에 ${NEWV}로 답하지 않았다" "The new server did not answer /api/health with ${NEWV} within ${WAIT}s")" 1
   T0=$(date +%s)
-  update_restart "$_mode" || say "경고: 서비스를 다시 시작하지 못했다($LABEL)." >&2
-  if wait_version "$OLDV" "$WAIT"; then say "이전 서버로 되돌렸다(${OLDV:-?})."
+  update_restart "$_mode" || say "$(t "경고: 서비스를 다시 시작하지 못했다($LABEL)." "Warning: could not restart the service ($LABEL).")" >&2
+  if wait_version "$OLDV" "$WAIT"; then say "$(t "이전 서버로 되돌렸다(${OLDV:-?})." "Rolled back to the previous server (${OLDV:-?}).")"
   else
     # 마지막 수단: 서비스가 내려가 있으면 지금(되돌린) plist로 다시 올린다
     if [ "$SYS_INSTALLED" != 1 ] && ! launchd_loaded; then
-      say "경고: 서비스가 내려가 있어 다시 올린다($PLIST)." >&2
+      say "$(t "경고: 서비스가 내려가 있어 다시 올린다($PLIST)." "Warning: the service is down, starting it again ($PLIST).")" >&2
       T0=$(date +%s)
-      if launchd_up "$PLIST" && wait_version "$OLDV" "$WAIT"; then say "이전 서버로 되돌렸다(${OLDV:-?})."; exit 3; fi
+      if launchd_up "$PLIST" && wait_version "$OLDV" "$WAIT"; then say "$(t "이전 서버로 되돌렸다(${OLDV:-?})." "Rolled back to the previous server (${OLDV:-?}).")"; exit 3; fi
     fi
-    say "경고: 되돌린 서버도 답하지 않는다. 로그를 확인해라: tail -n 30 $LOG" >&2
+    say "$(t "경고: 되돌린 서버도 답하지 않는다. 로그를 확인해라: tail -n 30 $LOG" "Warning: the restored server does not answer either. Check the log: tail -n 30 $LOG")" >&2
   fi
   exit 3
 }
@@ -1196,48 +1209,48 @@ find_hc() {
 find_hc
 
 # --with-hc이고 hc가 없으면 고정 버전 herdr-core를 받아 SHA256을 확인하고 직접 깐다. 실패해도 설치는 계속한다(hc는 선택). 코어는 띄우지 않는다.
-hc_fail() { say "herdr-core 자동 설치를 못 했다($1)."; }
+hc_fail() { say "$(t "herdr-core 자동 설치를 못 했다($1)." "Could not install herdr-core automatically ($1).")"; }
 hc_sha256() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
 # 임시 폴더 $1 안에 받고 해시를 확인한다. 실패하면 이유를 _hreason에 두고 1로 돌아온다(알리기는 부른 쪽이 한다).
 hc_fetch() {
   _hd=$1; _hsrc=$2; _hwant=$3
   rm -f "$_hd/hc.tar.gz"
   case "$_hsrc" in
-    https://*) curl --proto '=https' --tlsv1.2 -fsSL -o "$_hd/hc.tar.gz" "$_hsrc" || { _hreason="받지 못했다: $_hsrc"; return 1; } ;;
-    *) if [ -f "$_hsrc" ]; then cp "$_hsrc" "$_hd/hc.tar.gz" || { _hreason="파일을 못 읽었다: $_hsrc"; return 1; }; else _hreason="파일이 없다: $_hsrc"; return 1; fi ;;
+    https://*) curl --proto '=https' --tlsv1.2 -fsSL -o "$_hd/hc.tar.gz" "$_hsrc" || { _hreason="$(t "받지 못했다: $_hsrc" "download failed: $_hsrc")"; return 1; } ;;
+    *) if [ -f "$_hsrc" ]; then cp "$_hsrc" "$_hd/hc.tar.gz" || { _hreason="$(t "파일을 못 읽었다: $_hsrc" "could not read the file: $_hsrc")"; return 1; }; else _hreason="$(t "파일이 없다: $_hsrc" "file not found: $_hsrc")"; return 1; fi ;;
   esac
   _hgot=$(hc_sha256 "$_hd/hc.tar.gz")
-  if [ -z "$_hgot" ] || [ "$_hgot" != "$_hwant" ]; then _hreason="체크섬 불일치: 받은 파일이 예상과 다르다"; return 1; fi
+  if [ -z "$_hgot" ] || [ "$_hgot" != "$_hwant" ]; then _hreason="$(t "체크섬 불일치: 받은 파일이 예상과 다르다" "checksum mismatch: the downloaded file is not the expected one")"; return 1; fi
   return 0
 }
 # 임시 폴더 $1 안의 확인된 hc.tar.gz를 풀어 설치한다. 실패는 hc_fail로 알리고 1로 돌아온다.
 hc_unpack_install() {
   _hd=$1
-  mkdir "$_hd/x" && tar -xzf "$_hd/hc.tar.gz" -C "$_hd/x" || { hc_fail "압축을 풀지 못했다"; return 1; }
+  mkdir "$_hd/x" && tar -xzf "$_hd/hc.tar.gz" -C "$_hd/x" || { hc_fail "$(t "압축을 풀지 못했다" "could not extract the archive")"; return 1; }
   _hbin="$HOME/.local/bin"
   _hbundled="$_hd/x/Herdr Core.app/Contents/MacOS/herdr-core"
   _hcore="$_hd/x/herdr-core"
   if [ -x "$_hbundled" ] && [ "$(id -u)" != 0 ]; then
-    /usr/bin/codesign --verify --strict -R '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"' "$_hd/x/Herdr Core.app" || { hc_fail "Herdr 서명 확인 실패"; return 1; }
-    "$_hbundled" --version >/dev/null 2>&1 || { hc_fail "받은 herdr-core가 이 기기에서 실행되지 않는다"; return 1; }
-    mkdir -p "$_hbin" || { hc_fail "$_hbin 을 만들지 못했다"; return 1; }
-    "$_hbundled" --hc-install-bundle "$_hbundled" "$_hbin/herdr-core" || { hc_fail "Herdr Core.app 설치 실패"; return 1; }
+    /usr/bin/codesign --verify --strict -R '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"' "$_hd/x/Herdr Core.app" || { hc_fail "$(t "Herdr 서명 확인 실패" "Herdr signature check failed")"; return 1; }
+    "$_hbundled" --version >/dev/null 2>&1 || { hc_fail "$(t "받은 herdr-core가 이 기기에서 실행되지 않는다" "the downloaded herdr-core does not run on this machine")"; return 1; }
+    mkdir -p "$_hbin" || { hc_fail "$(t "$_hbin 을 만들지 못했다" "could not create $_hbin")"; return 1; }
+    "$_hbundled" --hc-install-bundle "$_hbundled" "$_hbin/herdr-core" || { hc_fail "$(t "Herdr Core.app 설치 실패" "Herdr Core.app install failed")"; return 1; }
   else
-    [ -f "$_hcore" ] || { hc_fail "받은 묶음에 herdr-core가 없다"; return 1; }
+    [ -f "$_hcore" ] || { hc_fail "$(t "받은 묶음에 herdr-core가 없다" "the downloaded bundle has no herdr-core")"; return 1; }
     chmod 755 "$_hcore"
-    "$_hcore" --version >/dev/null 2>&1 || { hc_fail "받은 herdr-core가 이 기기에서 실행되지 않는다"; return 1; }
-    mkdir -p "$_hbin" || { hc_fail "$_hbin 을 만들지 못했다"; return 1; }
+    "$_hcore" --version >/dev/null 2>&1 || { hc_fail "$(t "받은 herdr-core가 이 기기에서 실행되지 않는다" "the downloaded herdr-core does not run on this machine")"; return 1; }
+    mkdir -p "$_hbin" || { hc_fail "$(t "$_hbin 을 만들지 못했다" "could not create $_hbin")"; return 1; }
     cp "$_hcore" "$_hbin/herdr-core.new" && chmod 755 "$_hbin/herdr-core.new" && mv -f "$_hbin/herdr-core.new" "$_hbin/herdr-core" \
-      || { rm -f "$_hbin/herdr-core.new"; hc_fail "$_hbin/herdr-core 를 쓰지 못했다"; return 1; }
+      || { rm -f "$_hbin/herdr-core.new"; hc_fail "$(t "$_hbin/herdr-core 를 쓰지 못했다" "could not write $_hbin/herdr-core")"; return 1; }
   fi
   if ! command -v hc >/dev/null 2>&1 && [ ! -e "$_hbin/hc" ] && [ ! -L "$_hbin/hc" ]; then
-    ln -s herdr-core "$_hbin/hc" || hc_fail "hc 링크를 못 만들었다"
+    ln -s herdr-core "$_hbin/hc" || hc_fail "$(t "hc 링크를 못 만들었다" "could not create the hc link")"
   fi
   return 0
 }
 install_hc() {
   [ "$WITHHC" = 1 ] || return 0  # 기본: 받지 않는다
-  if [ "$NOHC" = 1 ]; then say "(--no-hc: herdr-core 설치 건너뜀)"; return 0; fi
+  if [ "$NOHC" = 1 ]; then say "$(t "(--no-hc: herdr-core 설치 건너뜀)" "(--no-hc: herdr-core install skipped)")"; return 0; fi
   [ -z "${SHELTIE_HC:-}" ] || return 0
   case "$(uname -m)" in
     arm64|aarch64) _htarget=macos-aarch64; _hpin=$HC_SHA_MACOS_AARCH64 ;;
@@ -1247,31 +1260,31 @@ install_hc() {
   _hsrc=${SHELTIE_HC_URL:-}
   _hmirror=""
   if [ -z "$_hsrc" ]; then
-    if [ -z "$_htarget" ]; then say "(herdr-core 자동 설치 건너뜀: 이 CPU용 빌드가 없다)"; return 0; fi
+    if [ -z "$_htarget" ]; then say "$(t "(herdr-core 자동 설치 건너뜀: 이 CPU용 빌드가 없다)" "(herdr-core auto install skipped: no build for this CPU)")"; return 0; fi
     _hsrc="$HC_BASE_URL/herdr-core-$_htarget.tar.gz"
     _hmirror="$HC_MIRROR_URL/herdr-core-$_htarget.tar.gz"
   fi
   _hwant=${SHELTIE_HC_SHA256:-$_hpin}
   case "$_hsrc" in
-    http://*) hc_fail "herdr-core는 https로만 받는다: $_hsrc"; return 0 ;;
+    http://*) hc_fail "$(t "herdr-core는 https로만 받는다: $_hsrc" "herdr-core is only downloaded over https: $_hsrc")"; return 0 ;;
   esac
   if [ "$DRY" = 1 ]; then
-    say "+ herdr-core $HC_PIN_VERSION 설치($_hsrc)"
-    [ -z "$_hmirror" ] || say "+   실패하면 미러에서 받기($_hmirror)"
+    say "$(t "+ herdr-core $HC_PIN_VERSION 설치($_hsrc)" "+ install herdr-core $HC_PIN_VERSION ($_hsrc)")"
+    [ -z "$_hmirror" ] || say "$(t "+   실패하면 미러에서 받기($_hmirror)" "+   if that fails, download from the mirror ($_hmirror)")"
     return 0
   fi
-  [ -n "$_hwant" ] || { hc_fail "검증할 체크섬이 없다"; return 0; }
-  _hdir=$(mktemp -d "${TMPDIR:-/tmp}/sheltie-hc.XXXXXX") || { hc_fail "임시 폴더를 못 만들었다"; return 0; }
-  say "herdr-core $HC_PIN_VERSION 을 설치한다($_hsrc)"
+  [ -n "$_hwant" ] || { hc_fail "$(t "검증할 체크섬이 없다" "no checksum to verify against")"; return 0; }
+  _hdir=$(mktemp -d "${TMPDIR:-/tmp}/sheltie-hc.XXXXXX") || { hc_fail "$(t "임시 폴더를 못 만들었다" "could not create a temporary folder")"; return 0; }
+  say "$(t "herdr-core $HC_PIN_VERSION 을 설치한다($_hsrc)" "Installing herdr-core $HC_PIN_VERSION ($_hsrc)")"
   if ! hc_fetch "$_hdir" "$_hsrc" "$_hwant"; then
     if [ -z "$_hmirror" ]; then hc_fail "$_hreason"; rm -rf "$_hdir"; return 0; fi
-    say "herdr-core를 원래 주소에서 못 받았다($_hreason). 미러에서 받는다($_hmirror)"
+    say "$(t "herdr-core를 원래 주소에서 못 받았다($_hreason). 미러에서 받는다($_hmirror)" "Could not download herdr-core from the original address ($_hreason). Trying the mirror ($_hmirror)")"
     hc_fetch "$_hdir" "$_hmirror" "$_hwant" || { hc_fail "$_hreason"; rm -rf "$_hdir"; return 0; }
   fi
   hc_unpack_install "$_hdir" || { rm -rf "$_hdir"; return 0; }
   rm -rf "$_hdir"
   find_hc
-  [ -n "$HC" ] || hc_fail "설치 뒤에도 hc를 찾지 못했다"
+  [ -n "$HC" ] || hc_fail "$(t "설치 뒤에도 hc를 찾지 못했다" "hc was still not found after the install")"
   return 0
 }
 
@@ -1280,9 +1293,9 @@ HC_TRY=0
 
 TS=
 if [ "${SHELTIE_SKIP_TAILSCALE:-}" != 1 ]; then
-  TS=$(find_tailscale) || die 1 "tailscale이 없다. https://tailscale.com/download 에서 설치하고 로그인한 뒤 다시 실행해라."
+  TS=$(find_tailscale) || die 1 "$(t "tailscale이 없다. https://tailscale.com/download 에서 설치하고 로그인한 뒤 다시 실행해라." "Tailscale was not found. Sheltie needs Tailscale on both this Mac and your phone, signed in to the same account on both. Install it from https://tailscale.com/download, sign in, then run this again.")"
   if ! "$TS" status --json 2>/dev/null | "$PYTHON" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("BackendState")=="Running" else 1)' 2>/dev/null; then
-    die 1 "tailscale이 로그인돼 있지 않다. Tailscale 앱을 열어 로그인한 뒤 다시 실행해라."
+    die 1 "$(t "tailscale이 로그인돼 있지 않다. Tailscale 앱을 열어 로그인한 뒤 다시 실행해라." "Tailscale is not signed in. Open the Tailscale app and sign in (use the same account as on your phone), then run this again.")"
   fi
 fi
 
@@ -1304,7 +1317,7 @@ fi
 [ -n "$SRC" ] || SRC=$DEFAULT_SRC
 case "$SRC" in
   https://*) ;;
-  http://*) die 1 "서버 파일은 https로만 받는다: $SRC" ;;
+  http://*) die 1 "$(t "서버 파일은 https로만 받는다: $SRC" "The server file is only downloaded over https: $SRC")" ;;
 esac
 
 run mkdir -p "$DATA_DIR" "$PLIST_DIR" "$HOME/Library/Logs"
@@ -1314,23 +1327,23 @@ else
   TMP=$(mktemp "$DATA_DIR/sheltie.XXXXXX")
   trap 'rm -f "$TMP"' EXIT
   case "$SRC" in
-    https://*) curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP" "$SRC" || die 1 "서버 파일을 받지 못했다: $SRC" ;;
-    *) [ -f "$SRC" ] || die 1 "서버 파일이 없다: $SRC"; cp "$SRC" "$TMP" ;;
+    https://*) curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP" "$SRC" || die 1 "$(t "서버 파일을 받지 못했다: $SRC" "Could not download the server file: $SRC")" ;;
+    *) [ -f "$SRC" ] || die 1 "$(t "서버 파일이 없다: $SRC" "Server file not found: $SRC")"; cp "$SRC" "$TMP" ;;
   esac
-  [ -s "$TMP" ] || die 1 "받은 서버 파일이 비어 있다: $SRC"
+  [ -s "$TMP" ] || die 1 "$(t "받은 서버 파일이 비어 있다: $SRC" "The downloaded server file is empty: $SRC")"
   "$PYTHON" -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$TMP" \
-    || die 1 "받은 서버 파일이 올바른 파이썬이 아니다: $SRC"
+    || die 1 "$(t "받은 서버 파일이 올바른 파이썬이 아니다: $SRC" "The downloaded server file is not valid Python: $SRC")"
   if [ "$SRC" = "$DEFAULT_SRC" ]; then
     # 릴리스 매니페스트의 해시와 맞는지(서명 검증은 설치된 서버가 업데이트 때 한다)
     _man="${DEFAULT_SRC%/*}/manifest.json"
     TMPM=$(mktemp "$DATA_DIR/manifest.XXXXXX")
     trap 'rm -f "$TMP" "$TMPM"' EXIT
-    curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPM" "$_man" || die 1 "릴리스 manifest.json을 받지 못했다: $_man"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPM" "$_man" || die 1 "$(t "릴리스 manifest.json을 받지 못했다: $_man" "Could not download the release manifest.json: $_man")"
     "$PYTHON" -c '
 import hashlib, json, sys
 want = json.load(open(sys.argv[1]))["files"]["sheltie.py"]
 sys.exit(0 if hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest() == want else 1)
-' "$TMPM" "$TMP" 2>/dev/null || die 1 "받은 서버 파일이 릴리스 manifest.json의 해시와 다르다: $SRC"
+' "$TMPM" "$TMP" 2>/dev/null || die 1 "$(t "받은 서버 파일이 릴리스 manifest.json의 해시와 다르다: $SRC" "The downloaded server file does not match the hash in the release manifest.json: $SRC")"
     rm -f "$TMPM"
   fi
   chmod 0755 "$TMP"
@@ -1346,11 +1359,11 @@ case "$SRC" in
   *) if [ -d "$(dirname "$SRC")/web" ]; then _wmode=--from-dir; _warg="$(cd "$(dirname "$SRC")" && pwd)/web"; fi ;;
 esac
 if [ -z "$_wmode" ]; then
-  say "(웹 화면 파일 없음: $(dirname "$SRC")/web)"
+  say "$(t "(웹 화면 파일 없음: $(dirname "$SRC")/web)" "(no web files: $(dirname "$SRC")/web)")"
 elif [ "$DRY" = 1 ]; then
   printf '+ %s %s web-install --dir %s %s %s\n' "$PYTHON" "$SERVER" "$WEB_DIR" "$_wmode" "$_warg"
 elif ! "$PYTHON" "$SERVER" web-install --dir "$WEB_DIR" "$_wmode" "$_warg"; then
-  say "경고: 웹 화면 파일을 두지 못했다. 서버는 그대로 설치한다(웹 화면은 다음 업데이트 때 채워진다)." >&2
+  say "$(t "경고: 웹 화면 파일을 두지 못했다. 서버는 그대로 설치한다(웹 화면은 다음 업데이트 때 채워진다)." "Warning: could not place the web files. The server is installed anyway (the web screen is filled in at the next update).")" >&2
 fi
 # 이전 설치: 새 서버 파일이 제자리에 있을 때만 내리고 설정을 옮긴다(init이 새 토큰을 만들기 전에).
 old_stop_and_move
@@ -1375,14 +1388,14 @@ fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(c, f, indent=2)
 os.replace(tmp, p)
-' || die 1 "설정 파일을 고치지 못했다: $CONFIG"
+' || die 1 "$(t "설정 파일을 고치지 못했다: $CONFIG" "Could not update the config file: $CONFIG")"
   PORT=$(config_port)
 else
   [ -n "$PORT" ] || PORT=8790
 fi
 
 # ---- 2b. Claude Code·Codex·Qwen Code 훅, OpenCode 플러그인
-if [ "$NOHOOKS" = 1 ]; then say "(--no-hooks: 훅 등록 건너뜀)"; else hooks_apply install "$PYTHON"; fi
+if [ "$NOHOOKS" = 1 ]; then say "$(t "(--no-hooks: 훅 등록 건너뜀)" "(--no-hooks: hook registration skipped)")"; else hooks_apply install "$PYTHON"; fi
 
 # ---- 2c. sheltie 명령(~/.local/bin/sheltie)
 install_command
@@ -1398,14 +1411,14 @@ SYS_INSTALLED=0
 [ -z "$HERE" ] || [ ! -f "$HERE/deploy/user-launchagent.plist.in" ] || TEMPLATE="$HERE/deploy/user-launchagent.plist.in"
 if [ "$SYS_INSTALLED" = 1 ]; then
   # 외장 홈 맥에서 sudo로 시스템 위치에 설치한 경우: 사용자 plist를 만들거나 bootout하지 않고 다시 띄우기만 한다.
-  say "시스템 위치에 설치돼 있다($SYS_PLIST). 서비스를 다시 시작한다."
+  say "$(t "시스템 위치에 설치돼 있다($SYS_PLIST). 서비스를 다시 시작한다." "Installed in the system location ($SYS_PLIST). Restarting the service.")"
   if ! run launchctl kickstart -k "gui/$UID_N/$LABEL"; then
-    die 5 "서비스를 다시 시작하지 못했다. 터미널에서 실행해라: launchctl bootstrap gui/$UID_N '$SYS_PLIST'"
+    die 5 "$(t "서비스를 다시 시작하지 못했다. 터미널에서 실행해라: launchctl bootstrap gui/$UID_N '$SYS_PLIST'" "Could not restart the service. Run this in a terminal: launchctl bootstrap gui/$UID_N '$SYS_PLIST'")"
   fi
 elif [ "$DRY" = 1 ]; then
-  say "+ $PLIST 작성(python=$PYTHON, server=$SERVER, log=$LOG)"
+  say "$(t "+ $PLIST 작성(python=$PYTHON, server=$SERVER, log=$LOG)" "+ write $PLIST (python=$PYTHON, server=$SERVER, log=$LOG)")"
 else
-  write_plist "$PLIST" || die 1 "plist를 만들지 못했다."
+  write_plist "$PLIST" || die 1 "$(t "plist를 만들지 못했다." "Could not create the plist.")"
   cp "$PLIST" "$PLIST_COPY"
 fi
 if [ "$SYS_INSTALLED" != 1 ]; then
@@ -1415,8 +1428,8 @@ if [ "$SYS_INSTALLED" != 1 ]; then
   elif launchd_down; ! launchd_up "$PLIST"; then
     rm -f "$PLIST"
     {
-      echo "launchctl bootstrap이 실패했다. 홈이 외장 볼륨이면 ~/Library/LaunchAgents를 못 쓴다."
-      echo "아래 한 줄을 터미널에서 실행하면(관리자 비밀번호 필요) 시스템 위치에 설치된다. 끝나면 'sh install.sh'를 다시 실행해라."
+      echo "$(t "launchctl bootstrap이 실패했다. 홈이 외장 볼륨이면 ~/Library/LaunchAgents를 못 쓴다." "launchctl bootstrap failed. If your home folder is on an external volume, ~/Library/LaunchAgents cannot be used.")"
+      echo "$(t "아래 한 줄을 터미널에서 실행하면(관리자 비밀번호 필요) 시스템 위치에 설치된다. 끝나면 'sh install.sh'를 다시 실행해라." "Run the line below in a terminal (needs the admin password) to install it in the system location. Then run 'sh install.sh' again.")"
       echo "sudo install -o root -g wheel -m 644 '$PLIST_COPY' /Library/LaunchAgents/ && launchctl bootstrap gui/$UID_N '$SYS_PLIST'"
     } >&2
     exit 5
@@ -1438,24 +1451,24 @@ sys.exit(0 if any(v and k.endswith(port) for k, v in (d.get("AllowFunnel") or {}
 if [ -n "$TS" ]; then
   if [ "$DRY" != 1 ] && funnel_on; then
     {
-      echo "tailscale Funnel이 포트 ${PORT}에 켜져 있다. 이대로면 서버가 인터넷에 공개된다."
-      echo "Funnel을 끈 뒤 다시 실행해라: $TS funnel --https=$PORT off"
-      echo "(지금 설정 보기: $TS funnel status)"
+      echo "$(t "tailscale Funnel이 포트 ${PORT}에 켜져 있다. 이대로면 서버가 인터넷에 공개된다." "Tailscale Funnel is on for port ${PORT}. As it is, the server is exposed to the internet.")"
+      echo "$(t "Funnel을 끈 뒤 다시 실행해라: $TS funnel --https=$PORT off" "Turn Funnel off, then run this again: $TS funnel --https=$PORT off")"
+      echo "$(t "(지금 설정 보기: $TS funnel status)" "(to see the current setting: $TS funnel status)")"
     } >&2
     exit 8
   elif [ "$DRY" != 1 ] && "$TS" serve status 2>/dev/null | grep -F ":$PORT " >/dev/null \
      && "$TS" serve status 2>/dev/null | grep -F "proxy http://127.0.0.1:$PORT" >/dev/null; then
-    say "tailscale serve가 이미 설정돼 있다(:$PORT)."
+    say "$(t "tailscale serve가 이미 설정돼 있다(:$PORT)." "tailscale serve is already set up (:$PORT).")"
   elif ! run "$TS" serve --bg "--https=$PORT" "http://127.0.0.1:$PORT"; then
-    die 6 "tailscale serve 설정에 실패했다. Tailscale 관리 콘솔(DNS 탭)에서 HTTPS 인증서를 켰는지 확인하고, 직접 실행해 봐라: $TS serve --bg --https=$PORT http://127.0.0.1:$PORT"
+    die 6 "$(t "tailscale serve 설정에 실패했다. Tailscale 관리 콘솔(DNS 탭)에서 HTTPS 인증서를 켰는지 확인하고, 직접 실행해 봐라: $TS serve --bg --https=$PORT http://127.0.0.1:$PORT" "tailscale serve failed. In the Tailscale admin console (DNS tab), check that HTTPS certificates are enabled, then try it yourself: $TS serve --bg --https=$PORT http://127.0.0.1:$PORT")"
   fi
 else
-  say "(tailscale 건너뜀)"
+  say "$(t "(tailscale 건너뜀)" "(tailscale skipped)")"
 fi
 
 # ---- 5. health
 if [ "$DRY" = 1 ]; then
-  say "+ GET http://127.0.0.1:$PORT/api/health (토큰 인증)"
+  say "$(t "+ GET http://127.0.0.1:$PORT/api/health (토큰 인증)" "+ GET http://127.0.0.1:$PORT/api/health (with token)")"
 else
   TOKEN=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$CONFIG")
   TRIES=${SHELTIE_HEALTH_TRIES:-10}
@@ -1465,8 +1478,8 @@ else
        | curl -fsS -m 3 -o /dev/null -K - 2>/dev/null; then ok=1; break; fi
     i=$((i + 1)); sleep 1
   done
-  [ "$ok" = 1 ] || die 7 "서버가 응답하지 않는다. 로그를 확인해라: tail -n 30 $LOG"
-  say "서버 동작 확인(포트 $PORT)."
+  [ "$ok" = 1 ] || die 7 "$(t "서버가 응답하지 않는다. 로그를 확인해라: tail -n 30 $LOG" "The server is not responding. Check the log: tail -n 30 $LOG")"
+  say "$(t "서버 동작 확인(포트 $PORT)." "Server is running (port $PORT).")"
 fi
 old_cleanup
 
@@ -1475,24 +1488,27 @@ if [ -n "$TS" ]; then
   if [ "$DRY" = 1 ]; then
     say "+ $PYTHON $SERVER pair"
   elif ! "$PYTHON" "$SERVER" pair; then
-    die 4 "설치는 끝났지만 pair 명령이 없거나 실패했다. 서버를 최신 버전으로 받아 다시 실행하거나, 앱에 주소와 토큰($CONFIG)을 직접 입력해라."
+    die 4 "$(t "설치는 끝났지만 pair 명령이 없거나 실패했다. 서버를 최신 버전으로 받아 다시 실행하거나, 앱에 주소와 토큰($CONFIG)을 직접 입력해라." "The install finished, but the pair command is missing or failed. Run the installer again with the latest server, or enter the address and token ($CONFIG) in the app by hand.")"
   fi
 else
-  say "(tailscale 없이 설치해서 pair는 건너뜀)"
+  say "$(t "(tailscale 없이 설치해서 pair는 건너뜀)" "(installed without tailscale, so pairing is skipped)")"
 fi
 # PC 웹 화면 주소(토큰은 출력하지 않는다: 설정 파일 위치만)
 if [ "$DRY" = 1 ]; then
   say "+ $PYTHON $SERVER web"
 else
-  "$PYTHON" "$SERVER" web || say "PC 웹 화면: http://localhost:$PORT/"
+  "$PYTHON" "$SERVER" web || say "$(t "PC 웹 화면: http://localhost:$PORT/" "PC web screen: http://localhost:$PORT/")"
 fi
 if [ "$NOHOOKS" != 1 ]; then
-  say "Claude Code·Codex·Qwen Code·OpenCode를 새로 시작해야 훅이 적용된다."
+  say "$(t "Claude Code·Codex·Qwen Code·OpenCode를 새로 시작해야 훅이 적용된다." "Restart any Claude Code, Codex, Qwen Code or OpenCode sessions that are already running, or the hooks will not apply to them.")"
 fi
 if [ "$WRAP_DONE" = 1 ] && [ "$DRY" != 1 ]; then
-  say "claude 셸 함수는 새 터미널부터 적용된다(지금 터미널은 source ~/.zshrc). 원래 claude로 띄우려면 command claude 또는 SHELTIE_NO_WRAP=1 claude."
+  say "$(t "claude 셸 함수는 새 터미널부터 적용된다(지금 터미널은 source ~/.zshrc). 원래 claude로 띄우려면 command claude 또는 SHELTIE_NO_WRAP=1 claude." "The claude shell function applies from a new terminal (in this one: source ~/.zshrc). To start the original claude, use command claude or SHELTIE_NO_WRAP=1 claude.")"
+fi
+if [ -n "$TS" ] && [ "$DRY" != 1 ]; then
+  say "$(t "폰의 Sheltie 앱에서 위 QR을 스캔하면 연결된다." "Next: open the Sheltie app on your phone and scan the QR code above.")"
 fi
 if [ -z "$HC" ]; then
-  say "herdr-core 없이 설치했다. 승인·질문 답, 대화 보기, 폰에서 Claude Code·Codex·Antigravity 새 세션은 그대로 된다."
-  say "터미널 화면 보기, 그 밖의 에이전트 새 세션, sheltie run은 herdr-core가 필요하다: 설치기를 --with-hc로 다시 실행(curl … | sh -s -- --with-hc)."
+  say "$(t "herdr-core 없이 설치했다. 훅·승인·질문 답·대화 보기와 폰에서 Claude Code·Codex·Antigravity·Gemini CLI·Copilot·Cursor·OpenCode·Qwen Code·Grok 새 세션은 그대로 된다." "Installed without herdr-core. Hooks, approvals, answering questions, viewing conversations and starting new Claude Code, Codex, Antigravity, Gemini CLI, Copilot, Cursor, OpenCode, Qwen Code and Grok sessions from your phone still work.")"
+  say "$(t "실시간 터미널 화면, 키 입력, sheltie run, Amp 세션은 herdr-core가 필요하다: 설치기를 --with-hc로 다시 실행(curl … | sh -s -- --with-hc)." "The live terminal view, key input, sheltie run and Amp sessions need herdr-core: run the installer again with --with-hc (curl … | sh -s -- --with-hc).")"
 fi

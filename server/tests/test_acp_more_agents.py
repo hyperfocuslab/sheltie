@@ -337,6 +337,13 @@ class DiscoverModelsTests(MoreBase):
         _argv, env = self.app.acp.local_launch(m.url)
         self.assertIn("extra-1", json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["sheltie-local"]["models"])
 
+    def test_local_launch_enables_only_local_provider(self):
+        m = self.serve([{"id": "e1"}])
+        self.local_cfg(base_url=m.url)
+        _argv, env = self.app.acp.local_launch(m.url)
+        conf = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(conf["enabled_providers"], [hr.LOCAL_PROVIDER])  # opencode/* 클라우드 모델이 메뉴에 안 섞인다
+
     def test_same_url_not_refetched_within_60s(self):
         m = self.serve([{"id": "e1"}])
         self.local_cfg(base_url=m.url)

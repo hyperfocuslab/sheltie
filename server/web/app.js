@@ -403,6 +403,9 @@
   const lastTr = {};   // 대화는 4초보다 자주 읽지 않는다
   let pollList, pollUsage, pollDetail;
 
+  const LAST_KEY = "sheltie.lastSelected";
+  function lastSelected() { try { return localStorage.getItem(LAST_KEY); } catch (_) { return null; } }
+  function rememberSelected(id) { try { if (id) localStorage.setItem(LAST_KEY, id); } catch (_) {} }
   async function loadList() {
     try {
       const r = await client.terminals();
@@ -414,7 +417,12 @@
       if (S.selected && !sel && !S.pendingSelect) S.selected = null;
       if (S.pendingSelect && sel) S.pendingSelect = false;
       let fresh = false;
-      if (!S.selected && S.sessions.length && !S.creating && window.innerWidth > 760) { S.selected = S.sessions[0].id; sel = selected(); fresh = true; }
+      // 새로고침 뒤 처음 고를 세션: 마지막으로 본 세션, 없으면 목록 맨 위(서버 순서가 아니라 사이드바에 보이는 순서)
+      if (!S.selected && S.sessions.length && !S.creating && window.innerWidth > 760) {
+        const last = lastSelected();
+        S.selected = (last && S.sessions.some((t) => t.id === last)) ? last : A.groupSessions(S.sessions)[0].items[0].id;
+        sel = selected(); fresh = true;
+      }
       if (sel && sel.state === "done") S.seen[sel.id] = sel.status_ms;
       if (fresh) loadDetail(true);
     } catch (e) { if (failed(e)) return; }
@@ -526,7 +534,7 @@
       try {
         const r = await client.createAgent(S.draftAgent, path, prompt, S.draftRole);
         if (S.draftRole && S.roles) S.roles[S.draftRole] = S.draftAgent;
-        S.creating = false; S.draftPrompt = ""; S.selected = r.id; S.pendingSelect = true; S.view = "chat"; S._newSeq++;
+        S.creating = false; S.draftPrompt = ""; S.selected = r.id; rememberSelected(r.id); S.pendingSelect = true; S.view = "chat"; S._newSeq++;
         refreshSoon(300);
       } catch (e) {
         if (e.unauthorized) return;
@@ -571,7 +579,7 @@
     }
     if (act0 === "zoom") { const im = b.querySelector("img"); if (im && im.src.startsWith("blob:")) openZoom(im.src); return; }
     if (act0 === "select") {
-      S.selected = b.dataset.id; S.creating = false; S.view = "chat"; S.notice = null; S.cardError = null; S.menu = null;
+      S.selected = b.dataset.id; rememberSelected(S.selected); S.creating = false; S.view = "chat"; S.notice = null; S.cardError = null; S.menu = null;
       const t = selected(); if (t && t.state === "done") S.seen[t.id] = t.status_ms;
       render(); loadDetail(true); return;
     }

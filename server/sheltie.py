@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.45"
+SERVER_VERSION = "1.0.46"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -275,19 +275,37 @@ def check_relay_url(url):
     return url.rstrip("/")
 
 
+def cli_ko(env=None):
+    """명령줄 출력 언어: SHELTIE_LANG(ko|en), 없으면 LC_ALL → LC_MESSAGES → LANG이 ko로 시작하면 한국어. 설치기와 같은 규칙."""
+    env = os.environ if env is None else env
+    forced = (env.get("SHELTIE_LANG") or "").strip().lower()
+    if forced in ("ko", "en"):
+        return forced == "ko"
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = env.get(k)
+        if v:
+            return v.lower().startswith("ko")
+    return False
+
+
+def tr(ko, en):
+    """명령줄 문구 하나(한국어, 영어)."""
+    return ko if cli_ko() else en
+
+
 def init_config(path=None, out=None):
     """설정이 없을 때만 만든다. 만들었으면 토큰을 한 번 출력한다. 반환: 만들었는지."""
     out = out or sys.stdout
     path = path or config_path()
     ensure_private_dir(os.path.dirname(path))
     if os.path.exists(path):
-        print("설정이 이미 있어 그대로 둔다: %s" % path, file=out)
+        print(tr("설정이 이미 있어 그대로 둔다: %s", "Config already exists, left as is: %s") % path, file=out)
         return False
     cfg = json.loads(json.dumps(DEFAULTS))
     cfg["token"] = secrets.token_urlsafe(32)
     write_private(path, cfg)
-    print("설정을 만들었다: %s" % path, file=out)
-    print("토큰(앱에 한 번 입력): %s" % cfg["token"], file=out)
+    print(tr("설정을 만들었다: %s", "Created config: %s") % path, file=out)
+    print(tr("토큰(QR이 안 될 때만 앱에 입력): %s", "Token (enter it in the app only if the QR does not work): %s") % cfg["token"], file=out)
     return True
 
 
@@ -10392,7 +10410,9 @@ class AcpManager:
                     "npm": "@ai-sdk/openai-compatible", "name": "Local",
                     "options": {"baseURL": url, "apiKey": self.local_key(lc) or "local"},
                     "models": models}},
-                "model": "%s/%s" % (LOCAL_PROVIDER, model), "permission": dict(OPENCODE_ASK_PERMISSION)}
+                "model": "%s/%s" % (LOCAL_PROVIDER, model), "permission": dict(OPENCODE_ASK_PERMISSION),
+                # 우리 제공자만: OpenCode 자체 클라우드 무료 모델(opencode/*)이 메뉴에 섞이면 고른 순간 코드가 밖으로 나간다
+                "enabled_providers": [LOCAL_PROVIDER]}
         dirs = agent_search_dirs(self.app.home, cat.path_env, cat.extra_dirs)
         env = acp_child_env(ACP_AGENTS[ACP_LOCAL_AGENT], None, find_executable("node", dirs))
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(conf)
@@ -11096,6 +11116,21 @@ def acp_child_env(spec, cli, node):
     return env
 
 
+def hc_error_reason(e):
+    """HcError → 앱·웹에 보일 짧은 이유(hc가 {"error":{"kind":...}}를 주면 kind)."""
+    msg = str(e)
+    try:
+        kind = ((json.loads(msg) or {}).get("error") or {}).get("kind")
+        if isinstance(kind, str) and kind:
+            return kind[:60]
+    except (ValueError, AttributeError, TypeError):
+        pass
+    m = re.search(r'"kind"\s*:\s*"([^"]{1,60})"', msg)
+    if m:
+        return m.group(1)
+    return (msg.splitlines() or ["hc_failed"])[0][:120] or "hc_failed"
+
+
 class MultiBackend:
     """App의 self.hc 자리. id가 훅 세션이면 HookBackend, 아니면 hc(동작 그대로).
     hc가 없는 설치(hc_path가 ""이거나 실행 파일이 없음)는 hc를 부르지 않고 훅 세션만 다룬다(경고는 한 번)."""
@@ -11132,6 +11167,17 @@ class MultiBackend:
         if not self.hc_enabled():
             return hooks
         return list(self.hc.ls()) + hooks
+
+    def ls_soft(self):
+        """(목록, hc 오류 이유 또는 None). hc ls가 실패하면(소켓 경로 너무 김 등) hc를 없는 것처럼 훅·ACP 세션만 돌려준다."""
+        hooks = self.hooks.ls()
+        if not self.hc_enabled():
+            return hooks, None
+        try:
+            return list(self.hc.ls()) + hooks, None
+        except HcError as e:
+            log.warning("hc ls 실패(훅 세션만 돌려준다): %s", e)
+            return hooks, hc_error_reason(e)
 
     def get(self, tid):
         if self.hooks.has(tid):
@@ -12534,10 +12580,7 @@ class App:
         return info
 
     def api_terminals(self):
-        try:
-            terms = self.hc.ls()
-        except HcError:
-            raise ApiError(502, "hc_failed")
+        terms, hc_error = self.hc.ls_soft()  # hc가 실패해도 훅·ACP 세션은 돌려준다(hc는 선택 사항)
         out = []
         for t in terms:
             tid = t.get("address")
@@ -12581,7 +12624,10 @@ class App:
             i["blocked_since"] = since.get(i["id"])
             i["branch"] = self.branches.get(i.get("cwd"))
             i["cwd_rel"] = self.cwd_rel(i.get("cwd"))
-        return {"terminals": out}
+        res = {"terminals": out}
+        if hc_error:
+            res["hc_error"] = hc_error
+        return res
 
     def api_desktop_session(self, local_id):
         """GET /api/desktop-sessions/<local_…>: 데스크톱 앱 답의 세션 링크([제목](#local_<uuid>)) → 지금 목록의 터미널 id.
@@ -12592,7 +12638,7 @@ class App:
         if titles is None:
             return {"terminal": None}
         try:
-            live = {t.get("address"): t.get("name") for t in self.hc.ls()}
+            live = {t.get("address"): t.get("name") for t in self.hc.ls_soft()[0]}
         except HcError:
             raise ApiError(502, "hc_failed")
         for fresh in (False, True):
@@ -14505,13 +14551,13 @@ def cmd_web_install(args, out=None, err=None):
         else:
             files = web_files_from_manifest(opts["--manifest"])
             if files is None:
-                print("웹 화면 파일이 릴리스에 없어 그대로 둔다", file=out)
+                print(tr("웹 화면 파일이 릴리스에 없어 그대로 둔다", "No web files in this release, left as is"), file=out)
                 return 3
         install_web(opts["--dir"], files, keep_prev=keep)
     except (OSError, ValueError) as e:
-        print("웹 화면 파일을 두지 못했다(그대로 둠): %s" % e, file=err)
+        print(tr("웹 화면 파일을 두지 못했다(그대로 둠): %s", "Could not place the web files (left as is): %s") % e, file=err)
         return 1
-    print("웹 화면 파일 %d개: %s" % (len(files), opts["--dir"]), file=out)
+    print(tr("웹 화면 파일 %d개: %s", "Web files: %d in %s") % (len(files), opts["--dir"]), file=out)
     return 0
 
 
@@ -14526,14 +14572,15 @@ def cmd_web(out=None, cfg=None, runner=None):
     """웹 화면 주소 출력. 토큰은 출력하지 않는다(설정 파일 위치만)."""
     out = out or sys.stdout
     cfg = cfg or load_config()
-    print("PC 웹 화면: %s" % web_local_url(cfg), file=out)
+    print(tr("PC 웹 화면: %s", "PC web view: %s") % web_local_url(cfg), file=out)
     try:
         remote = server_public_url(cfg, runner=runner)
     except Exception:  # noqa: BLE001  tailscale이 없거나 응답이 이상해도 로컬 주소는 보여 준다
         remote = None
     if remote:
-        print("다른 기기(Tailscale): %s/" % remote.rstrip("/"), file=out)
-    print("처음 열면 토큰을 붙여 넣는다: %s 의 token 값(폰 앱과 같은 토큰)"
+        print(tr("다른 기기(Tailscale): %s/", "Other devices (Tailscale): %s/") % remote.rstrip("/"), file=out)
+    print(tr("처음 열면 토큰을 붙여 넣는다: %s 의 token 값(폰 앱과 같은 토큰)",
+             "On first open, paste the token: the token value in %s (same token as the phone app)")
           % (cfg.get("_path") or "~/.config/sheltie/config.json"), file=out)
     return 0
 
@@ -15743,7 +15790,7 @@ def cmd_serve():
         return 2
     if not cfg.get("token") or len(cfg["token"]) < 20:
         log.error("토큰이 없거나 짧다. init을 먼저 돌려라")
-        print("토큰이 없거나 짧다. init을 먼저 돌려라", file=sys.stderr)
+        print(tr("토큰이 없거나 짧다. init을 먼저 돌려라", "The token is missing or too short. Run init first."), file=sys.stderr)
         return 2
     try:
         check_bind(cfg["bind"])
@@ -15853,16 +15900,16 @@ def cmd_pair(out=None, cfg=None, runner=None, enable_vt=None):
     cfg = cfg or load_config()
     tok = cfg.get("token") or ""
     if len(tok) < 20:
-        print("토큰이 없거나 짧다. init을 먼저 돌려라", file=sys.stderr)
+        print(tr("토큰이 없거나 짧다. init을 먼저 돌려라", "The token is missing or too short. Run init first."), file=sys.stderr)
         return 2
     url = server_public_url(cfg, runner=runner)
     if not url:
-        print("서버 주소를 못 정했다. 설정에 public_url을 넣거나 Tailscale을 켜라", file=sys.stderr)
+        print(tr("서버 주소를 못 정했다. 설정에 public_url을 넣거나 Tailscale을 켜라", "Could not work out the server address. Turn on Tailscale or set public_url in the config."), file=sys.stderr)
         return 1
     link = pair_url(url, tok)
     print(qr_halfblocks(qr_encode(link), ansi=ansi), file=out)
     print("", file=out)
-    print("아이폰 카메라로 QR을 찍거나 이 주소를 열어라(토큰이 들어 있다):", file=out)
+    print(tr("폰의 Sheltie 앱(또는 iPhone 카메라)으로 QR을 찍거나 이 주소를 열어라(토큰이 들어 있다):", "Scan this QR with the Sheltie app on your phone (or the iPhone camera), or open this link. It contains your token:"), file=out)
     print(link, file=out)
     return 0
 
@@ -16377,9 +16424,9 @@ def cmd_codex_trust(args, env=None, out=None, err=None, timeout=CODEX_TRUST_TIME
         print(str(e).replace("\n", " ")[:300], file=err)
         return 1
     if added:
-        print("Codex 훅 신뢰 등록: %d개" % added, file=out)
+        print(tr("Codex 훅 신뢰 등록: %d개", "Codex hooks trusted: %d") % added, file=out)
     else:
-        print("Codex 훅이 이미 신뢰돼 있다(%d개)" % already, file=out)
+        print(tr("Codex 훅이 이미 신뢰돼 있다(%d개)", "Codex hooks already trusted (%d)") % already, file=out)
     return 0
 
 
