@@ -138,7 +138,8 @@ svg { display: block; flex: none; }
 .btn.block { width: 100%; }
 .list { flex: 1; overflow-y: auto; overflow-x: hidden; padding-bottom: var(--s4); min-height: 0; }
 .grp-head { display: flex; align-items: center; gap: var(--s1); width: 100%; padding: var(--s3) var(--s4) var(--s1); color: var(--dim); font-size: var(--fs-meta); font-weight: var(--fw-medium); }
-.grp-head .ico { width: 12px; height: 12px; }
+.grp-head .ico { width: 12px; height: 12px; flex: none; }
+.grp-head span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }  /* 긴 폴더 이름은 한 줄로 자른다 */
 .grp-head em { font-style: normal; margin-left: auto; font-variant-numeric: tabular-nums; }
 .row { display: grid; grid-template-columns: 20px minmax(0, 1fr) 8px; column-gap: var(--s3); align-items: start; width: calc(100% - var(--s3)); margin: 0 var(--s2) 0 var(--s2);
   padding: var(--s2) var(--s2) var(--s2) var(--s3); border-radius: var(--r-md); }
@@ -163,8 +164,8 @@ svg { display: block; flex: none; }
 .m-sub { font-size: var(--fs-meta); color: var(--dim); line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-sub .sep { margin: 0 var(--s1); }
 /* 넓은 창: 맥락·상태와 Enter 안내를 한 줄에. 좁아지면 안내가 먼저 줄고(누를 수 있는 칩을 가리지 않게) 그다음 상태가 말줄임 */
-.foot { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--s1) var(--s4); margin-top: var(--s2); padding: 0 var(--s4); }
-.foot .hint { margin: 0 0 0 auto; padding: 0; flex: 0 1000 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s4); margin-top: var(--s2); padding: 0 var(--s4); }
+.foot .hint { margin: 0 0 0 auto; padding: 0; flex: none; white-space: nowrap; }  /* 한 줄에 안 들어가면 잘리지 않고 다음 줄 오른쪽으로 */
 .ctx { display: flex; flex-wrap: nowrap; flex: 1 1 auto; align-items: center; gap: var(--s3); row-gap: var(--s1); min-width: 0; color: var(--dim); font-size: var(--fs-meta); }
 .ctx .bar { width: 160px; margin: 0; flex: 0 100 160px; min-width: 48px; }  /* 줄이 좁으면 막대가 먼저 준다 */
 .ctx b { font-weight: var(--fw-medium); color: var(--text); font-variant-numeric: tabular-nums; }

@@ -152,3 +152,12 @@ test("groupSessions: 최근 활동순(폴더·세션), 대기 폴더는 맨 위,
   assert.deepEqual(g[2].items.map((t) => t.id), ["mid", "old", "none"]);
   assert.deepEqual(A.groupSessions([T("a", "idle", "x"), T("b", "idle", "x")])[0].items.map((t) => t.id), ["a", "b"]);
 });
+
+test("groupSessions: 데스크톱 앱 scratch 대화는 폴더마다 따로가 아니라 '기타' 하나로", () => {
+  const T = (id, rel) => A.normalizeTerminal({ id, title: id, state: "idle", status: { state: "idle" }, cwd_rel: rel, caps: [] });
+  const s = "Library/Application Support/Claude/scratch-workspaces/55359f8c/scratch-2026-12-03-";
+  const g = A.groupSessions([T("a", s + "8ee3a7"), T("b", s + "893f23"), T("c", null), T("d", "github/novel-desk")]);
+  assert.deepEqual(g.map((x) => [x.rel, x.items.map((t) => t.id)]), [[null, ["a", "b", "c"]], ["github/novel-desk", ["d"]]]);
+  assert.ok(A.isScratch("C:\\Users\\x\\scratch-workspaces\\u\\s"));
+  assert.ok(!A.isScratch("github/scratch-workspacesX"));
+});

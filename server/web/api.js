@@ -122,13 +122,16 @@
     };
   }
   const RANK = { blocked: 0, working: 1 };
+  /** Claude 데스크톱 앱이 폴더 없이 연 대화(…/scratch-workspaces/…). 폰 앱(TerminalTree.isScratch)처럼 '기타'로 묶는다. */
+  function isScratch(rel) { return typeof rel === "string" && rel.split(/[\\/]/).includes("scratch-workspaces"); }
   /** 폴더별 묶음. 요청 대기가 있는 폴더가 위, 나머지 폴더는 가장 최근에 움직인 세션 순. 묶음 안은 대기 → 진행 → 나머지,
    *  같은 등급은 최근 활동(status_ms) 순, 시각이 없으면 뒤로(서로는 서버 순서). */
   function groupSessions(list) {
     const groups = [];
     list.forEach((t, i) => {
-      let g = groups.find((x) => x.rel === t.cwd_rel);
-      if (!g) groups.push((g = { rel: t.cwd_rel, items: [], order: i }));
+      const rel = isScratch(t.cwd_rel) ? null : t.cwd_rel;
+      let g = groups.find((x) => x.rel === rel);
+      if (!g) groups.push((g = { rel, items: [], order: i }));
       g.items.push([t, i]);
     });
     const rank = (t) => (t.state in RANK ? RANK[t.state] : 2);
@@ -215,7 +218,7 @@
   /** 글자 조각만(고를 수 있는 종류는 뺀다). */
   function statusParts(st) { return statusItems(st).filter((i) => !i.kind).map((i) => i.text); }
 
-  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isUnseen, makePoller, TOKEN_KEY, statusParts, statusItems, choiceItems, PERMISSION_MODES };
+  const api = { createClient, ApiError, errorText, MESSAGES, normalizeTerminal, groupSessions, isScratch, isUnseen, makePoller, TOKEN_KEY, statusParts, statusItems, choiceItems, PERMISSION_MODES };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SheltieApi = api;
 })(typeof window !== "undefined" ? window : globalThis);
