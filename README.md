@@ -4,8 +4,8 @@ Server for the **Sheltie** app (iPhone; Android in closed testing). It runs on a
 
 It works two ways:
 
-- **Without herdr-core (default).** The installer adds Sheltie hooks to Claude Code and Codex. Run `claude` or `codex` as usual in Terminal, iTerm, VS Code or Windows Terminal, and approvals, questions and plan approvals reach your phone. Without `hc`, you can also read conversations, check subscription limits, start new Claude Code, Codex or Antigravity sessions from your phone, send messages to or stop those sessions, and open the PC browser view (`localhost:8790`).
-- **With [herdr-core](https://herdr.dev) (`hc`, optional).** Adds the live terminal screen and key input, `sheltie run`, and new sessions for other agents (Gemini CLI, Qwen Code, OpenCode, etc.).
+- **Without herdr-core (default).** The installer adds Sheltie hooks to Claude Code and Codex. Run `claude` or `codex` as usual in Terminal, iTerm, VS Code or Windows Terminal, and approvals, questions and plan approvals reach your phone. Without `hc`, you can also read conversations, check subscription limits, start new sessions from your phone (Claude Code, Codex, Antigravity, Gemini CLI, Copilot, Cursor, OpenCode, Qwen Code, Grok; started over ACP), send messages to or stop those sessions, and open the PC browser view (`localhost:8790`).
+- **With [herdr-core](https://herdr.dev) (`hc`, optional).** Adds the live terminal screen and key input and `sheltie run`. Amp sessions also need it.
 
 **Get the iPhone app:** [Sheltie on the App Store](https://apps.apple.com/app/id6837271201)
 
@@ -17,10 +17,14 @@ Not affiliated with herdr or Anthropic.
 
 - The [Sheltie app](https://apps.apple.com/app/id6837271201) on your iPhone (iOS 18+), or the Android app from the [closed test](https://hyperfocuslab.app/en/sheltie/#android)
 - macOS with `python3` (3.9+), or Windows 10/11 (x64) with Python 3.9+ from [python.org](https://www.python.org/downloads/)
-- Claude Code or Codex (Antigravity also works for sessions started from your phone). herdr-core (`hc`) is optional and not installed by default, see above
-- [Tailscale](https://tailscale.com) on the computer and the phone. The server listens on `127.0.0.1` and is exposed only inside your tailnet with `tailscale serve`. It never uses Funnel.
+- At least one supported agent CLI (Claude Code and Codex for hooks; the agents listed above for sessions started from your phone). herdr-core (`hc`) is optional and not installed by default, see above
+- **[Tailscale](https://tailscale.com) installed on both the PC and the phone, signed in to the same account.** The app cannot reach the server without it. The server listens on `127.0.0.1` and is exposed only inside your tailnet with `tailscale serve`. It never uses Funnel.
 
 ## Install
+
+### Step 0: install Tailscale on both
+
+Install [Tailscale](https://tailscale.com/download) on the PC and on the phone, and sign in to the same account on both. Then continue with your OS below.
 
 ### macOS
 
@@ -64,7 +68,7 @@ The installer adds a hook block to `~/.claude/settings.json` and `~/.codex/hooks
 - Codex asks you to trust new hooks once: run `/hooks` in Codex and choose Trust all.
 - Codex has no Always allow, so the phone shows Allow and Deny only.
 - If you don't answer within about 9 minutes, the prompt falls back to the terminal.
-- Hook sessions are answer-only. To send messages or stop a session without herdr-core, start a new Claude Code, Codex or Antigravity session from your phone; the live terminal screen and key input need herdr-core (`hc`).
+- Hook sessions are answer-only. To send messages to or stop a session without herdr-core, start a new session from your phone (over ACP); the live terminal screen and key input need herdr-core (`hc`).
 
 ## What it can do
 
