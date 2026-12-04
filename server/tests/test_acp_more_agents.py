@@ -231,6 +231,135 @@ class LocalModelsTests(MoreBase):
         self.assertEqual([x["model"] for x in self.app.acp.local_cfg()["models"]], many[:8])
 
 
+class FakeModels:
+    """가짜 모델 서버: GET /v1/models → data 목록. status가 200이 아니면 그 코드와 본문."""
+
+    def __init__(self, data, status=200, raw=None):
+        self.data, self.status, self.raw, self.calls = data, status, raw, []
+        srv = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                srv.calls.append((self.path, self.headers.get("Authorization")))
+                raw = srv.raw if srv.raw is not None else json.dumps({"object": "list", "data": srv.data}).encode()
+                self.send_response(srv.status)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d/v1" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class DiscoverModelsTests(MoreBase):
+    def serve(self, data, **kw):
+        m = FakeModels(data, **kw)
+        self.addCleanup(m.close)
+        return m
+
+    def models(self, which=-1):
+        conf = json.loads(self.entries(event="start")[which]["env"]["OPENCODE_CONFIG_CONTENT"])
+        return conf["provider"]["sheltie-local"]["models"]
+
+    def launch_once(self):
+        self.use("opencode-local")
+        self.go("opencode-local", "안녕")
+        self.fin()
+
+    def test_discovered_models_listed(self):
+        m = self.serve([{"id": "qwen3.8-flash"}, {"id": "inkling-2-mini", "context_length": 131072},
+                        {"id": "ctx-meta", "meta": {"n_ctx": 4096}}, {"id": 5}, {"id": "x" * 201}, {"nope": 1}])
+        self.local_cfg(base_url=m.url)
+        self.launch_once()
+        got = self.models()
+        self.assertEqual(list(got), ["qwen3.8-flash", "inkling-2-mini", "ctx-meta"])
+        self.assertEqual(got["inkling-2-mini"], {"name": "inkling-2-mini", "limit": {"context": 131072, "output": 8192}})
+        self.assertEqual(got["ctx-meta"]["limit"]["context"], 4096)
+        self.assertEqual(got["qwen3.8-flash"]["limit"]["context"], 32768)
+        self.assertEqual(m.calls[0], ("/v1/models", "Bearer " + SECRET))
+
+    def test_config_first_dedupe_default_excluded(self):
+        m = self.serve([{"id": "qwen3.8-flash"}, {"id": "b", "context_length": 1000}, {"id": "a"}, {"id": "c"}])
+        self.local_cfg(base_url=m.url, models=[{"model": "b", "name": "Bee", "context": 2000}])
+        self.launch_once()
+        got = self.models()
+        self.assertEqual(list(got), ["qwen3.8-flash", "b", "a", "c"])
+        self.assertEqual(got["b"], {"name": "Bee", "limit": {"context": 2000, "output": 8192}})
+
+    def test_cap_16_extra(self):
+        m = self.serve([{"id": "d%d" % i} for i in range(30)])
+        self.local_cfg(base_url=m.url, models=["c%d" % i for i in range(8)])
+        self.launch_once()
+        got = self.models()
+        self.assertEqual(len(got) - 1, 16)
+        self.assertEqual(list(got)[1:9], ["c%d" % i for i in range(8)])
+        self.assertEqual(list(got)[9], "d0")
+
+    def test_discover_false(self):
+        m = self.serve([{"id": "other"}])
+        self.local_cfg(base_url=m.url, discover=False)
+        self.launch_once()
+        self.assertEqual(list(self.models()), ["qwen3.8-flash"])
+        self.assertEqual(m.calls, [])
+
+    def test_failures_do_not_break_launch(self):
+        for kw in ({"data": [], "status": 500}, {"data": [], "raw": b"not json"}, {"data": [], "raw": b'{"data": 3}'}):
+            m = self.serve(**kw)
+            self.app.acp._lm_mem, self.app.acp._lm_seen = None, {}
+            self.local_cfg(base_url=m.url)
+            self.launch_once()
+            self.assertEqual(list(self.models()), ["qwen3.8-flash"], kw)
+        self.assertTrue([x for x in self.logged if "로컬 모델 목록 읽기 실패" in x])
+
+    def test_cache_survives_restart_and_no_secret(self):
+        m = self.serve([{"id": "qwen3.8-flash"}, {"id": "extra-1"}])
+        self.local_cfg(base_url=m.url)
+        self.launch_once()
+        path = os.path.join(os.path.dirname(self.app.acp.state_path), "local_models.json")
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        data = json.loads(raw)
+        self.assertEqual([x["model"] for x in data["models"]], ["qwen3.8-flash", "extra-1"])
+        self.assertIn("fetched_at", data)
+        self.assertNotIn(SECRET, raw)
+        self.assertFalse([x for x in self.logged if SECRET in x])
+        # 서버가 죽고 다시 떠도(메모리 비움, 서버 응답 없음) 마지막 목록을 쓴다
+        m.close()
+        self.app.acp._lm_mem, self.app.acp._lm_seen = None, {}
+        self.assertEqual([x["model"] for x in self.app.acp._lm_known()], ["qwen3.8-flash", "extra-1"])
+        _argv, env = self.app.acp.local_launch(m.url)
+        self.assertIn("extra-1", json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["sheltie-local"]["models"])
+
+    def test_same_url_not_refetched_within_60s(self):
+        m = self.serve([{"id": "e1"}])
+        self.local_cfg(base_url=m.url)
+        self.launch_once()
+        n = len(m.calls)
+        self.app.acp.local_launch(m.url)
+        self.app.acp.local_launch(m.url)
+        time.sleep(0.2)
+        self.assertEqual(len(m.calls), n)
+
+    def test_lease_grant_triggers_background_fetch(self):
+        m = self.serve([{"id": "qwen3.8-flash"}, {"id": "leased-extra"}])
+        b = FakeBroker([granted("L1", m.url[:-3])])
+        self.addCleanup(b.close)
+        self.app.acp.lease_wait, self.app.acp.lease_pause, self.app.acp.lease_renew = 1, 0.05, 0.1
+        self.local_cfg(base_url=None, lease={"url": b.url, "mode": "llm"})
+        self.launch_once()
+        wait_for(lambda: m.calls)
+        wait_for(lambda: self.app.acp._lm_known() is not None)
+        _argv, env = self.app.acp.local_launch(m.url)
+        self.assertIn("leased-extra", json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["sheltie-local"]["models"])
+
+
 class GuardTests(MoreBase):
     def refused(self, agent):
         code, res = self.req("POST", "/api/agents", {"agent": agent, "path": "proj", "prompt": "안녕"})

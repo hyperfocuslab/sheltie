@@ -137,7 +137,7 @@ MAX_BODY = 64 * 1024
 # 이 프로세스가 뜬 시각(/api/health의 started). 설치기가 재설치 뒤 응답한 서버가 새 서버인지 대조한다.
 PROCESS_STARTED = time.time()
 # 서버 버전(/api/health의 server_version). 릴리스(ops/release-server.sh)마다 올린다. 자동 업데이트는 이보다 높은 버전만 받는다.
-SERVER_VERSION = "1.0.44"
+SERVER_VERSION = "1.0.45"
 POLL_INTERVAL = 15
 BIND_RETRY = 10
 EVENTS_MAX_BACKOFF = 30
@@ -9415,6 +9415,9 @@ def acp_clean_user_set(data):
 # hc 경로도 있는 에이전트(설정 acp_agents나 hc가 없을 때, 또는 hc가 첫 지시를 못 받는데 지시가 있을 때 ACP)
 ACP_HC_AGENTS = ("claude", "codex", "gemini", "copilot", "cursor", "opencode", "qwen", "grok")
 ACP_LOCAL_AGENT = "opencode-local"  # 늘 ACP(hc 경로 없음). 설정 local_model에 model이 있을 때만 목록에 나온다
+LOCAL_MODELS_FILE = "local_models.json"  # 설정 폴더: 모델 서버 /v1/models에서 읽은 마지막 목록(opencode-local 모델 메뉴)
+LOCAL_MODELS_EVERY = 60       # 같은 주소의 모델 목록은 이 초 안에 다시 읽지 않는다
+LOCAL_MODELS_EXTRA_MAX = 16   # 설정 models + 자동으로 찾은 모델 합계 상한(기본 모델 제외)
 ACP_STATE_FILE = "acp_sessions.json"  # 설정 폴더: ACP로 연 세션 목록(서버를 다시 띄워도 목록·이어 말하기 유지)
 # own_log 에이전트(Cursor ACP는 meta.json뿐, Gemini는 기록을 못 찾을 수 있다): 대화 보기용 자체 기록. 설정 폴더
 # acp_logs/<tid>.jsonl에 받은 session/update 알림을 그대로, 보낸 글은 user_message_chunk 알림 모양으로 한 줄씩 붙인다
@@ -9967,6 +9970,9 @@ class AcpManager:
         self.state_path = None  # acp_sessions.json(None이면 저장하지 않는다)
         self.wall = time.time
         self._save_lock = threading.Lock()
+        self._lm_lock = threading.Lock()
+        self._lm_seen = {}                   # 모델 주소 → 마지막으로 목록을 읽으러 간 monotonic 시각
+        self._lm_mem = None                  # 읽은 목록 [{model, context}] (None이면 아직 없음: 파일을 본다)
         self.keychain_run = subprocess.run   # opencode-local 키(macOS 키체인) 읽기
         self.inspect_run = subprocess.run    # Grok 권한 guard(grok inspect --json)
         self._inspect_ok = {}                # (실행 파일 실제 경로, mtime, 크기, cwd) → (시각, [(파일, mtime)…])
@@ -10205,6 +10211,7 @@ class AcpManager:
                "context": ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None,
                "keychain": ((kc["service"], kc["account"]) if isinstance(kc, dict)
                             and all(isinstance(kc.get(k), str) and kc[k] for k in ("service", "account")) else None),
+               "discover": v.get("discover") is not False,
                "lease_url": url(lease.get("url")),
                "lease_mode": lease.get("mode") if isinstance(lease.get("mode"), str) and lease["mode"] else "llm"}
         if not out["base_url"] and not out["lease_url"]:
@@ -10233,6 +10240,98 @@ class AcpManager:
             if len(out) >= 8:
                 break
         return out
+
+    # --- 모델 서버 GET {url}/models(OpenAI 호환)로 찾은 모델: 메모리 + 설정 폴더 local_models.json 캐시
+    @staticmethod
+    def _lm_parse(raw):
+        """/v1/models 응답 본문 → [{model, context}] (잘못되면 None). id는 200자 이하 문자열만."""
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list):
+            return None
+        out, seen = [], set()
+        for it in data:
+            m = it.get("id") if isinstance(it, dict) else None
+            if not isinstance(m, str) or not m.strip() or len(m) > 200 or m.strip() in seen:
+                continue
+            meta = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+            ctx = None
+            for c in (it.get("context_length"), it.get("max_model_len"), it.get("max_context"), meta.get("n_ctx")):
+                if isinstance(c, int) and not isinstance(c, bool) and c > 0:
+                    ctx = c
+                    break
+            seen.add(m.strip())
+            out.append({"model": m.strip(), "context": ctx})
+        return out
+
+    def _lm_fetch(self, url, key):
+        """GET {url}/models → [{model, context}], 실패는 None(경고 한 줄, 키·주소 없이)."""
+        req = urllib.request.Request(url.rstrip("/") + "/models", method="GET",
+                                     headers={"Authorization": "Bearer " + (key or "local")})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                raw = r.read(1 << 20)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            log.warning("로컬 모델 목록 읽기 실패: %s", type(e).__name__)
+            return None
+        got = self._lm_parse(raw)
+        if got is None:
+            log.warning("로컬 모델 목록 읽기 실패: 응답 형식")
+        return got
+
+    def _lm_path(self):
+        return os.path.join(os.path.dirname(self.state_path), LOCAL_MODELS_FILE) if self.state_path else None
+
+    def _lm_known(self):
+        """마지막으로 읽은 목록(없으면 파일, 그것도 없으면 None)."""
+        with self._lm_lock:
+            if self._lm_mem is not None:
+                return list(self._lm_mem)
+        path = self._lm_path()
+        if not path:
+            return None
+        try:
+            with open(path, "rb") as f:
+                data = json.loads(f.read(1 << 20).decode("utf-8"))
+            items = data.get("models") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                return None
+            out = self._lm_parse(json.dumps({"data": [{"id": x.get("model"), "context_length": x.get("context")}
+                                                      for x in items if isinstance(x, dict)]}))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        with self._lm_lock:
+            if self._lm_mem is None:
+                self._lm_mem = out
+        return out
+
+    def _lm_refresh(self, url, lc, force=False):
+        """url의 모델 목록을 읽어 메모리·캐시 파일에 둔다(같은 주소는 60초 안에 다시 안 읽는다). 읽었으면 True."""
+        with self._lm_lock:
+            now = time.monotonic()
+            last = self._lm_seen.get(url)
+            if last is not None and now - last < LOCAL_MODELS_EVERY and not force:
+                return False
+            self._lm_seen[url] = now
+        got = self._lm_fetch(url, self.local_key(lc))
+        if got is None:
+            return False
+        with self._lm_lock:
+            self._lm_mem = got
+        path = self._lm_path()
+        if path:
+            with self._save_lock:
+                try:
+                    write_private(path, {"fetched_at": self.wall(), "models": got})
+                except OSError as e:
+                    log.warning("로컬 모델 목록 저장 실패: %s", e)
+        return True
+
+    def _lm_refresh_bg(self, url, lc):
+        threading.Thread(target=self._lm_refresh, args=(url, lc), name="acp-local-models", daemon=True).start()
 
     def local_key(self, lc):
         """키체인(security find-generic-password -s 서비스 -a 계정 -w)의 키. 없거나 못 읽으면 None. 로그에 남기지 않는다."""
@@ -10273,7 +10372,21 @@ class AcpManager:
             return {"name": name, "limit": {"context": ctx or lc["context"] or LOCAL_CONTEXT_DEFAULT,
                                             "output": LOCAL_OUTPUT_TOKENS}}
         models = {model: entry(model, None)}
-        for x in lc["models"]:
+        extra = list(lc["models"])
+        if lc["discover"]:
+            known = self._lm_known()
+            if lc["base_url"]:  # 임대 쓰는 설정은 임대를 받은 직후에 읽는다(_lease_acquire)
+                if known is None:
+                    self._lm_refresh(url, lc)
+                    known = self._lm_known()
+                else:
+                    self._lm_refresh_bg(url, lc)
+            seen = {model} | {x["model"] for x in extra}
+            for x in known or []:
+                if x["model"] not in seen:
+                    seen.add(x["model"])
+                    extra.append({"model": x["model"], "name": x["model"], "context": x["context"]})
+        for x in extra[:LOCAL_MODELS_EXTRA_MAX]:
             models[x["model"]] = entry(x["name"], x["context"])
         conf = {"provider": {LOCAL_PROVIDER: {
                     "npm": "@ai-sdk/openai-compatible", "name": "Local",
@@ -10358,6 +10471,8 @@ class AcpManager:
                     log.warning("GPU 임대 연장 실패 %s: %s", tid, st)
         threading.Thread(target=renew, name="acp-lease-renew", daemon=True).start()
         log.info("GPU 임대 받음 %s", tid)
+        if lc["discover"]:
+            self._lm_refresh_bg(self._local_url(url), lc)
         return lease
 
     def _lease_release(self, lease):
