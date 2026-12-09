@@ -511,6 +511,35 @@ class HookWaitCommandTests(WakeBase):
         self.assertEqual(box["r"][0], 2)
         self.assertEqual(len(calls), 2)
 
+    def test_parent_watch_exits_0_when_reparented(self):
+        stop, calls = threading.Event(), []
+        pids = iter([500, 500, 1])
+        th = hr.watch_parent(500, stop, getppid=lambda: next(pids), exit_fn=calls.append, interval=0.01)
+        th.join(3)
+        self.assertEqual(calls, [0])
+
+    def test_parent_watch_silent_when_parent_alive_and_stops(self):
+        stop, calls = threading.Event(), []
+        th = hr.watch_parent(500, stop, getppid=lambda: 500, exit_fn=calls.append, interval=0.01)
+        time.sleep(0.15)
+        stop.set()
+        th.join(3)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(calls, [])
+
+    def test_parent_watch_skipped_when_started_under_init(self):
+        self.assertIsNone(hr.watch_parent(1, threading.Event(), getppid=lambda: 2, exit_fn=lambda c: None))
+
+    def test_cmd_parent_dies_while_waiting_exits_0_quietly(self):
+        self.hook("claude", self.stop_body())
+        pids, calls = [500], []
+        box = self.cmd_bg(getppid=lambda: pids[0], parent_exit=calls.append, parent_poll=0.05)
+        self.attached()
+        time.sleep(0.2)
+        self.assertEqual(calls, [])
+        pids[0] = 1
+        wait_for(lambda: calls == [0])
+
     def test_main_dispatch(self):
         with mock.patch.object(hr, "cmd_hook_wait", return_value=2) as m:
             self.assertEqual(hr.main(["hook-wait", "claude"]), 2)

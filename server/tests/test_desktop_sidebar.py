@@ -188,6 +188,27 @@ class SidebarMergeTest(SidebarBase):
         self.wall.t += 25 * 3600
         self.assertEqual(hb.prune(), [tid])  # 앱 정보가 떨어졌으니 24시간 규칙이 다시 적용된다
 
+    def test_unchanged_gen_and_sessions_skips_rescan(self):
+        self.write("a", cliSessionId=A, title="a", cwd="/w/a", lastActivityAt=self.ms(3))
+        hb = self.backend()
+        tid = hr.hook_session_tid(A)
+        self.assertTrue(hb.has(tid))
+        with mock.patch.object(hr, "hook_session_tid", side_effect=AssertionError("rescan")):
+            for _ in range(5):
+                self.assertTrue(hb.has(tid))
+                hb.ls()
+
+    def test_new_hook_session_triggers_merge_again(self):
+        self.write("a", cliSessionId=A, lastAssistantCliSessionId=B, title="두 id", cwd="/w/a",
+                   lastActivityAt=self.ms(3))
+        hb = self.backend()
+        tb, ta = hr.hook_session_tid(B), hr.hook_session_tid(A)
+        self.assertTrue(hb.has(tb))
+        hb.has(tb)  # 두 번째: 건너뜀
+        hb.touch(ta, "claude", {"session_id": A, "cwd": "/w/a"}, self.home)  # 새 훅 세션
+        self.assertFalse(hb.has(tb))  # 다시 합쳐 먼저 합친 synth를 뺀다
+        self.assertTrue(hb.has(ta))
+
     def test_first_hook_after_merge_counts_as_new_session(self):
         self.write("a", cliSessionId=A, title="열린 세션", cwd="/w/a", lastActivityAt=self.ms(3))
         hb = self.backend()

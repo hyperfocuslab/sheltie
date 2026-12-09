@@ -150,9 +150,9 @@ class HookBackgroundTests(hw.WakeBase):
         self.tick(30)
         self.assertEqual(self.state(), "working")
         self.alive[4242] = False  # 완료 기록 없이 Claude가 죽었다
-        self.tick(15)
-        self.assertEqual(self.state(), "done")
-        self.assertEqual(cats(self.pusher.payloads), ["HR_DONE"])
+        self.tick(15)  # 작업을 거두고 끝남을 알린 뒤, 죽은 프로세스의 세션도 목록에서 뺀다
+        self.assertIn("HR_DONE", cats(self.pusher.payloads))
+        self.assertFalse(self.app.hooks.has(TID))
 
     def test_ppid_not_claude_ignored(self):
         # 훅을 부른 프로세스가 Claude가 아니면(셸 등) pid로 판정하지 않는다
@@ -235,12 +235,91 @@ class HookPpidCommandTests(hb.HookBase):
             self.run_cmd("claude", load("claude-stop-2.1.329.json"))
             self.run_cmd("claude", load("claude-session-start-2.1.329.json"))
         self.assertEqual(seen[0].get(hr.HOOK_PPID_KEY), os.getppid())
-        self.assertNotIn(hr.HOOK_PPID_KEY, seen[1])
+        self.assertEqual(seen[1].get(hr.HOOK_PPID_KEY), os.getppid())  # 모든 이벤트에 들어간다
+        perm = hr.hook_add_ppid(json.dumps(load("claude-permission-bash-2.1.329.json")).encode(), 99)
+        self.assertEqual(json.loads(perm)[hr.HOOK_PPID_KEY], 99)
 
     def test_add_ppid_keeps_bad_body(self):
         self.assertEqual(hr.hook_add_ppid(b"not json \"Stop\"", 7), b"not json \"Stop\"")
         self.assertEqual(json.loads(hr.hook_add_ppid(b'{"hook_event_name": "Stop", "a": "\xed\x95\x9c"}', 7)),
                          {"hook_event_name": "Stop", "a": "한", hr.HOOK_PPID_KEY: 7})
+
+
+class DeadBlockedTests(hw.WakeBase):
+    def setUp(self):
+        super().setUp()
+        self.now = 1000000.0
+        self.app.hooks.wall = lambda: self.now
+        self.alive = {}
+        self.app.hooks.proc_alive = lambda pid: self.alive.get(pid)
+        self.clk = [100.0]
+        self.app.hook_clock = lambda: self.clk[0]
+        self.body = load("claude-permission-bash-2.1.329.json")
+        self.body[hr.HOOK_PPID_KEY] = 4242
+        self.tid = self.tid_of(self.body)
+
+    def expire(self):
+        box = self.hook_bg("claude", self.body)
+        self.blocked(self.tid)
+        self.clk[0] += hr.HOOK_HOLD_SEC + 1
+        self.assertEqual(self.result(box), (200, {}))
+        self.assertEqual(self.status(self.tid)["state"], "blocked")
+
+    def tick(self, sec=0):
+        self.now += sec
+        self.app.poll()
+
+    def test_permission_stores_pid(self):
+        box = self.hook_bg("claude", self.body)
+        self.blocked(self.tid)
+        self.assertEqual(self.app.hooks.sessions[self.tid]["pid"], 4242)
+        self.clk[0] += hr.HOOK_HOLD_SEC + 1
+        self.result(box)
+
+    def test_dead_expired_blocked_is_removed(self):
+        self.expire()
+        self.alive[4242] = False
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertFalse(self.app.hooks.has(self.tid))
+
+    def test_unknown_liveness_keeps_session(self):
+        self.expire()
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)  # alive.get -> None
+        self.assertEqual(self.status(self.tid)["state"], "blocked")
+        self.alive[4242] = True
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertEqual(self.status(self.tid)["state"], "blocked")
+
+    def test_dead_working_session_is_removed(self):
+        self.hook("claude", load("claude-session-start-2.1.329.json", **{hr.HOOK_PPID_KEY: 4343}))
+        tid = hr.hook_session_tid(load("claude-session-start-2.1.329.json")["session_id"])
+        self.hook("claude", load("claude-user-prompt-submit-2.1.329.json", prompt="x", prompt_id="p1",
+                                 **{hr.HOOK_PPID_KEY: 4343}))
+        self.assertEqual(self.status(tid)["state"], "working")
+        self.alive[4343] = True
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertEqual(self.status(tid)["state"], "working")
+        self.alive[4343] = False
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertFalse(self.app.hooks.has(tid))
+
+    def test_synth_session_untouched(self):
+        self.hook("claude", load("claude-session-start-2.1.329.json", **{hr.HOOK_PPID_KEY: 4343}))
+        tid = hr.hook_session_tid(load("claude-session-start-2.1.329.json")["session_id"])
+        self.app.hooks.sessions[tid]["synth"] = True
+        self.alive[4343] = False
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertIn(tid, self.app.hooks.sessions)
+
+    def test_waiting_hold_untouched(self):
+        box = self.hook_bg("claude", self.body)
+        self.blocked(self.tid)
+        self.alive[4242] = False
+        self.tick(hr.HOOK_PID_CHECK_SEC + 1)
+        self.assertTrue(self.app.hooks.has(self.tid))
+        self.assertEqual(self.status(self.tid)["state"], "blocked")
+        self.clk[0] += hr.HOOK_HOLD_SEC + 1
+        self.result(box)
 
 
 class ClaudePidTests(unittest.TestCase):

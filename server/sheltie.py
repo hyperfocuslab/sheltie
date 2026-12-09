@@ -7580,6 +7580,7 @@ def hook_ask_card(tool_input):
 
 # hook 하위 명령이 Stop 본문에 넣는 자기 부모 pid(Claude 프로세스). 서버는 이 pid가 사라지면 남은 작업도 끝난 것으로 본다.
 HOOK_PPID_KEY = "sheltie_ppid"
+HOOK_PID_CHECK_SEC = 15  # 훅 세션의 Claude 생존 확인 간격(세션별, 초)
 
 
 def hook_bg_tasks(body):
@@ -7659,14 +7660,14 @@ def claude_pid_alive(pid):
 
 
 def hook_add_ppid(raw, ppid=None):
-    """Claude Stop 훅 본문에 부모 pid(HOOK_PPID_KEY)를 넣는다. 다른 이벤트나 읽을 수 없는 본문은 그대로."""
-    if b'"Stop"' not in raw:
+    """Claude 훅 본문(모든 이벤트)에 부모 pid(HOOK_PPID_KEY)를 넣는다. 읽을 수 없는 본문은 그대로."""
+    if b'"hook_event_name"' not in raw:
         return raw
     try:
         d = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return raw
-    if not isinstance(d, dict) or d.get("hook_event_name") != "Stop":
+    if not isinstance(d, dict) or not isinstance(d.get("hook_event_name"), str):
         return raw
     d[HOOK_PPID_KEY] = os.getppid() if ppid is None else ppid
     return json.dumps(d, ensure_ascii=False).encode("utf-8")
@@ -8519,6 +8520,8 @@ class HookBackend:
         self.home = home or os.path.expanduser("~")
         self.titles = titles  # DesktopTitles 또는 None(제목 없이 폴더 이름)
         self._desk_gen = None  # 마지막으로 합친 앱 폴더 훑기 번호
+        self._desk_sig = None  # 마지막으로 합친 때의 (gen, 세션 구성): 같으면 _sync_desktop을 건너뛴다
+        self._desk_cache = None  # (gen, [(entry, tids)], {tid: entry})
         self.agy_titles = agy_titles  # AgyTitles 또는 None
         self.acp_titles = None  # tid → ACP로 연 세션의 첫 글 제목(AcpManager.title) 또는 None
         self.lock = threading.Lock()
@@ -8528,6 +8531,11 @@ class HookBackend:
 
     def _agy_sidebar(self):
         return self.agy_titles.sidebar() if self.agy_titles is not None else ({}, frozenset())
+
+    def _desk_signature(self, gen):
+        """잠금 안에서. 합칠 입력(앱 훑기 번호, 세션 tid 집합, synth, 붙잡기가 있는 세션)."""
+        return (gen, frozenset(self.sessions), frozenset(t for t, s in self.sessions.items() if s.get("synth")),
+                frozenset(t for t, s in self.sessions.items() if s["holds"]))
 
     def _sync_desktop(self):
         """데스크톱 앱 사이드바(보관 안 된 local_*.json)를 훅 세션에 합친다. 읽기만 한다.
@@ -8543,12 +8551,20 @@ class HookBackend:
         except Exception:  # 앱 파일 모양이 바뀌어도 훅 세션은 계속 나와야 한다
             log.warning("데스크톱 세션 합치기 실패", exc_info=True)
             return
-        active = {}
-        for e in entries:
-            for i in e["ids"] + e.get("prior", []):
-                t = hook_session_tid(i)
-                if t:
-                    active.setdefault(t, e)
+        with self.lock:
+            # 앱 목록 훑기 번호(gen)와 세션 구성(tid 집합·synth·붙잡기 유무)이 지난번과 같으면 합칠 것이 없다
+            if self._desk_signature(gen) == self._desk_sig:
+                return
+        if self._desk_cache is None or self._desk_cache[0] != gen:
+            # entries의 tid 계산(정규식)은 gen마다 한 번
+            rows = [(e, [t for t in (hook_session_tid(i) for i in e["ids"] + e.get("prior", [])) if t])
+                    for e in entries]
+            act = {}
+            for e, ts in rows:
+                for t in ts:
+                    act.setdefault(t, e)
+            self._desk_cache = (gen, rows, act)
+        _, rows, active = self._desk_cache
         changed = gen != self._desk_gen
         missing = []
         retry = []
@@ -8563,9 +8579,8 @@ class HookBackend:
                             retry.append((tid, ses["session_id"]))
                 elif ses.pop("desk", None) is not None and ses.get("synth") and not ses["holds"]:
                     self._end_waiter(self.sessions.pop(tid), "session_end")
-            for e in entries:
-                have = [t for t in (hook_session_tid(i) for i in e["ids"] + e.get("prior", []))
-                        if t and t in self.sessions]
+            for e, ts in rows:
+                have = [t for t in ts if t in self.sessions]
                 if not have:
                     missing.append(e)
                 elif any(not self.sessions[t].get("synth") for t in have):
@@ -8609,6 +8624,8 @@ class HookBackend:
                     "waiter": None, "inbox": [], "wake_ready": False,
                     "synth": True, "desk": {"last": last, "starred": e["starred"]}}
         self._desk_gen = gen
+        with self.lock:
+            self._desk_sig = self._desk_signature(gen)
 
     def has(self, tid):
         if not isinstance(tid, str):
@@ -8649,6 +8666,9 @@ class HookBackend:
             if tp:
                 s["transcript"] = tp
             s["holds"] = [h for h in s["holds"] if h.state != "expired"]
+            pid = body.get(HOOK_PPID_KEY)
+            if agent == "claude" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+                s["pid"] = pid  # 최신 값(세션을 다시 열면 pid가 바뀐다)
             return new
 
     def set_base(self, tid, state, new_turn=False):
@@ -8770,6 +8790,34 @@ class HookBackend:
                 else:
                     ref.update(ids=ids, off=off, empty_at=empty_at)
         return ended
+
+    def dead_sessions(self):
+        """Claude 프로세스가 사라진 훅 세션 tid 목록(상태 무관: 막힘·진행 중·끝남·대기). 앱 사이드바에서 합친 synth와
+        waiting 붙잡기가 있는 세션은 뺀다(waiting은 연결 끊김(alive)이 처리한다). pid를 모르거나 판정이 None이면 남긴다.
+        세션별로 간격을 둔다."""
+        now = self.wall()
+
+        def eligible(s, pid):
+            return s.get("pid") == pid and not s.get("synth") and not any(h.state == "waiting" for h in s["holds"])
+        with self.lock:
+            cand = []
+            for t, s in self.sessions.items():
+                pid = s.get("pid")
+                if pid is None or not eligible(s, pid):
+                    continue
+                if now - s.get("pid_chk", 0.0) < HOOK_PID_CHECK_SEC:
+                    continue
+                s["pid_chk"] = now
+                cand.append((t, pid))
+        dead = []
+        for t, pid in cand:
+            if self.proc_alive(pid) is not False:
+                continue
+            with self.lock:
+                s = self.sessions.get(t)
+                if s is not None and eligible(s, pid):
+                    dead.append(t)
+        return dead
 
     def new_stop(self, tid, key):
         """Stop의 턴 id가 지난 Stop과 다르면 True(턴 id가 없으면 False)."""
@@ -11970,6 +12018,8 @@ class App:
         for tid, reason in self.hooks.bg_poll():
             log.info("훅 백그라운드 작업 끝 %s (%s)", tid, reason)
             self._hook_observe(tid)
+        for tid in self.hooks.dead_sessions():
+            self._hook_end(tid, "process_gone")
         try:
             terms = self.hc.ls()
         except HcError as e:
@@ -15961,14 +16011,39 @@ def cmd_hook(args, stdin=None, stdout=None, env=None, timeout=HOOK_CLIENT_TIMEOU
     return 0
 
 
+HOOK_PARENT_POLL_SEC = 2.0
+
+
+def watch_parent(orig_ppid, stop, getppid=None, exit_fn=None, interval=HOOK_PARENT_POLL_SEC):
+    """부모(claude)가 죽어 재부모되면(getppid가 바뀜) 아무것도 쓰지 않고 exit_fn(0)으로 끝낸다. 응답 대기 중에도 끝나도록
+    별도 daemon 스레드에서 돈다. 시작부터 ppid가 1이면(launchd 직속 등) 감시하지 않는다. stop이 켜지면 멈춘다.
+    Windows는 getppid가 부모가 죽어도 안 바뀌어 제외(기존 동작 유지). 감시 스레드를 돌려주거나, 안 돌리면 None."""
+    if IS_WINDOWS or orig_ppid <= 1:
+        return None
+    getppid = getppid or os.getppid
+    exit_fn = exit_fn or os._exit
+
+    def loop():
+        while not stop.wait(interval):
+            if getppid() != orig_ppid:
+                exit_fn(0)
+                return
+
+    th = threading.Thread(target=loop, name="hook-parent-watch", daemon=True)
+    th.start()
+    return th
+
+
 def cmd_hook_wait(args, stdin=None, stderr=None, env=None, timeout=HOOK_CLIENT_TIMEOUT, sleep=time.sleep,
-                  clock=time.monotonic, max_sec=HOOK_WAIT_MAX_SEC, down_sec=HOOK_WAIT_DOWN_SEC, started=None):
+                  clock=time.monotonic, max_sec=HOOK_WAIT_MAX_SEC, down_sec=HOOK_WAIT_DOWN_SEC, started=None,
+                  getppid=None, parent_exit=None, parent_poll=HOOK_PARENT_POLL_SEC):
     """`sheltie.py hook-wait claude`: Claude Code Stop 훅(asyncRewake)이 부른다. 로컬 서버의 POST /hook/claude/wait에
     붙어 폰에서 보낸 글을 기다린다. 글이 오면 stderr에 HOOK_WAKE_MARK 줄 + 글을 쓰고 2로 끝난다(세션이 깨어난다).
     끝(end)·빈 답·인증 오류·서버가 오래 안 닿음·herdr 안이면 아무것도 쓰지 않고 0. stdout에는 아무것도 쓰지 않는다.
     연결이 끊기거나 붙잡기 상한(again)이면 다시 붙는다. 로그 파일은 열지 않는다."""
     started = time.time() if started is None else started  # 프로세스 시작 때 한 번(재접속에도 같은 값)
     env = os.environ if env is None else env
+    orig_ppid = (getppid or os.getppid)()
     try:
         if env.get("HC_TERMINAL_ID"):
             return 0  # herdr 안: hc 터미널로 보낸다(두 번 전달 방지)
@@ -15995,6 +16070,15 @@ def cmd_hook_wait(args, stdin=None, stderr=None, env=None, timeout=HOOK_CLIENT_T
         host, port = cfg.get("bind") or "127.0.0.1", cfg["port"]
     except Exception:  # noqa: BLE001
         return 0
+    stop_watch = threading.Event()
+    watch_parent(orig_ppid, stop_watch, getppid, parent_exit, parent_poll)
+    try:
+        return _hook_wait_loop(agent, raw, host, port, tok, timeout, sleep, clock, max_sec, down_sec, stderr)
+    finally:
+        stop_watch.set()
+
+
+def _hook_wait_loop(agent, raw, host, port, tok, timeout, sleep, clock, max_sec, down_sec, stderr):
     start = clock()
     down_since = None
     fails = 0
