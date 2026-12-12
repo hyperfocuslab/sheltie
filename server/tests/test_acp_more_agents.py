@@ -3,6 +3,7 @@
 훅 중복, 기록 찾기·맥락 크기, 복원, GPU 중개기 임대(가짜 중개기). 가짜 ACP(fixtures/fake_acp_agent.py, FAKE_ACP_STYLE)의
 메시지 모양은 2026-12-03 실측(_scratch/herdr-remote/acp-test/multi/*.jsonl)을 따른다."""
 import http.server
+import io
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.response
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -256,6 +258,32 @@ class FakeModels:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+class LocalRedirectTests(unittest.TestCase):
+    def test_model_and_lease_keys_stay_on_original_origin(self):
+        mgr = hr.AcpManager(mock.Mock())
+        base = "https://model.invalid"
+        for method in ("GET", "POST"):
+            for target in (base, "https://other.invalid", "https://model.invalid:8443", "http://model.invalid"):
+                with self.subTest(method=method, target=target):
+                    seen = []
+
+                    def respond(handler, http_class, req, **kwargs):
+                        seen.append((req.get_method(), req.get_header("Authorization")))
+                        redirect = len(seen) == 1
+                        headers = {"location": target + "/next"} if redirect else {}
+                        resp = urllib.response.addinfourl(io.BytesIO(b'{"data":[]}'), headers, req.full_url,
+                                                          302 if redirect else 200)
+                        resp.msg = "redirect" if redirect else "ok"
+                        return resp
+
+                    with mock.patch.object(hr.urllib.request.AbstractHTTPHandler, "do_open", respond):
+                        if method == "GET":
+                            self.assertEqual(mgr._lm_fetch(base, "TEST"), [])
+                        else:
+                            self.assertEqual(mgr._lease_http(base, "/acquire", {}, "TEST", 1)[0], 200)
+                    self.assertEqual(seen, [(method, "Bearer TEST"), ("GET", "Bearer TEST" if target == base else None)])
 
 
 class DiscoverModelsTests(MoreBase):
@@ -1245,7 +1273,72 @@ class ConfigTests(MoreBase):
         self.fin()
         self.assertEqual(len({r["pid"] for r in self.entries(event="start")}), 2)
 
-    def test_reapply_failure_still_opens(self):
+    def test_load_without_modes_keeps_preference_and_prompts_in_safe_mode(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "bypassPermissions")[0], 200)
+        self.drop_conn()
+        with mock.patch.dict(os.environ, {"FAKE_ACP_MODE": ""}), self.assertLogs(hr.log, level="WARNING") as logs:
+            self.assertEqual(self.say("둘")[0], 200)
+            self.fin()
+        self.assertTrue(any(self.tid in line for line in logs.output))
+        self.assertEqual([r["params"]["modeId"] for r in self.entries("session/set_mode")],
+                         ["bypassPermissions", "default"])
+        self.assertEqual(len(self.entries("session/prompt")), 2)
+        self.assertEqual(self.st()["permission_mode"], "default")
+        self.assertEqual(self.app.acp.sessions[self.tid]["user_set"]["mode"], "bypassPermissions")
+
+    def test_load_forgets_removed_mode_only_and_prompts_in_safe_mode(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        self.assertEqual(self.config("effort", "max")[0], 200)
+        self.drop_conn()
+        self.app.acp.sessions[self.tid]["user_set"]["mode"] = "retired"
+        with mock.patch.dict(os.environ, {"FAKE_ACP_MODE": "bypassPermissions"}):
+            self.assertEqual(self.say("둘")[0], 200)
+            self.fin()
+        self.assertEqual([r["params"]["modeId"] for r in self.entries("session/set_mode")], ["default"])
+        self.assertEqual(len(self.entries("session/prompt")), 2)
+        self.assertEqual(self.st()["permission_mode"], "default")
+        self.assertEqual(self.app.acp.sessions[self.tid]["user_set"], {"effort": "max"})
+
+    def test_offline_mode_change_and_clear_without_launch(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "bypassPermissions")[0], 200)
+        self.drop_conn()
+        mgr = self.app.acp
+        with mock.patch.object(mgr, "launch", side_effect=hr.ApiError(400, "not_installed")) as launch:
+            self.assertEqual(self.config("mode", "nope")[0], 400)
+            for clear in ("", None):
+                self.assertEqual(self.config("mode", "plan")[0], 200)
+                mgr.sessions.clear()
+                self.assertEqual(mgr.restore(), 1)
+                self.assertEqual(mgr.sessions[self.tid]["user_set"], {"mode": "plan"})
+                if clear is None:
+                    mgr.sessions[self.tid]["seen_choices"] = {}  # 선택지까지 잃어도 해제 가능
+                self.assertEqual(self.config("mode", clear)[0], 200)
+                mgr.sessions.clear()
+                self.assertEqual(mgr.restore(), 1)
+                self.assertNotIn("mode", mgr.sessions[self.tid]["user_set"])
+            launch.assert_not_called()
+
+    def test_clear_live_bypass_before_next_prompt(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "bypassPermissions")[0], 200)
+        self.assertEqual(self.config("mode", None)[0], 200)
+        self.assertNotIn("mode", self.app.acp.sessions[self.tid]["user_set"])
+        self.assertEqual(self.say("둘")[0], 200)
+        self.fin()
+        self.assertEqual(len(self.entries("session/prompt")), 2)
+        self.assertEqual(self.st()["permission_mode"], "default")
+
+    def test_mode_config_reapply_failure_blocks_prompt(self):
         self.use("opencode")
         self.go("opencode", "안녕")
         self.fin()
@@ -1253,10 +1346,61 @@ class ConfigTests(MoreBase):
         self.drop_conn()
         with mock.patch.dict(os.environ, {"FAKE_ACP_NO_SET_CONFIG": "1"}):
             self.assertEqual(self.say("둘")[0], 200)
-            wait_for(lambda: len(self.entries("session/prompt")) == 2)
             self.fin()
-        self.assertIsNone(self.status(self.tid).get("msg"))
+        self.assertEqual(len(self.entries("session/prompt")), 1)
+        self.assertFalse(self.app.acp.manages(self.tid))
+        self.assertIn("error:", self.status(self.tid)["msg"])
         self.assertTrue(any(m.startswith("acp 설정 다시 적용 실패 %s mode=plan" % self.tid) for m in self.logged))
+
+    def test_model_reapply_failure_still_opens(self):
+        self.use("opencode")
+        self.go("opencode", "안녕")
+        self.fin()
+        self.assertEqual(self.config("model", "opencode/flint-40b-free")[0], 200)
+        self.drop_conn()
+        with mock.patch.dict(os.environ, {"FAKE_ACP_NO_SET_CONFIG": "1"}):
+            self.assertEqual(self.say("둘")[0], 200)
+            self.fin()
+        self.assertEqual(len(self.entries("session/prompt")), 2)
+        self.assertIsNone(self.status(self.tid).get("msg"))
+
+    def test_delayed_save_cannot_restore_revoked_bypass(self):
+        self.use_claude()
+        self.go("claude", "안녕")
+        self.fin()
+        self.assertEqual(self.config("mode", "bypassPermissions")[0], 200)
+        mgr = self.app.acp
+        waiting, resume = threading.Event(), threading.Event()
+        lock = mgr._save_lock
+
+        class DelayedLock:
+            def __enter__(self):
+                if threading.current_thread() is older:
+                    waiting.set()
+                    resume.wait(5)
+                return lock.__enter__()
+
+            def __exit__(self, *args):
+                return lock.__exit__(*args)
+
+        # 먼저 시작한 저장이 쓰기 잠금을 얻기 전에 사용자가 우회를 해제한다.
+        older = threading.Thread(target=mgr.save)
+        with mock.patch.object(mgr, "_save_lock", DelayedLock()):
+            older.start()
+            try:
+                self.assertTrue(waiting.wait(5))
+                self.assertEqual(self.config("mode", "default")[0], 200)
+            finally:
+                resume.set()
+                older.join(5)
+        self.assertFalse(older.is_alive())
+        self.drop_conn()
+        mgr.sessions.clear()
+        self.assertEqual(mgr.restore(), 1)
+        self.assertEqual(mgr.sessions[self.tid]["user_set"]["mode"], "default")
+        self.assertEqual(self.say("둘")[0], 200)
+        self.fin()
+        self.assertEqual(self.st()["permission_mode"], "default")
 
     def test_saved_and_restored(self):
         self.use("copilot")
@@ -1297,6 +1441,27 @@ class ConfigTests(MoreBase):
 
 
 class ChoicesUnitTests(unittest.TestCase):
+    def test_read_only_reapply_failure_closes_before_prompt(self):
+        for available in (True, False):
+            with self.subTest(available=available):
+                mgr = hr.AcpManager(mock.Mock())
+                mgr.sessions[ta.TID] = {"conn": None, "user_set": {"mode": "read-only"}}
+                conn = mock.Mock()
+                conn.choices.return_value = ({"mode": {"current": "agent", "options": [{"value": "read-only"}]}}
+                                             if available else {})
+                replies = [{"modes": {"currentModeId": "agent"}}]
+                if available:
+                    replies.append(hr.AcpError("refused"))
+                conn.request.side_effect = replies + [{"stopReason": "end_turn"}]
+                with mock.patch.object(mgr, "_open", return_value=conn):
+                    stop, error = mgr._turn_body(ta.TID, "codex", None, ta.SID, "/proj", "둘", None, {})
+                methods = [c.args[0] for c in conn.request.call_args_list]
+                self.assertEqual(methods, ["session/load", "session/set_mode"] if available else ["session/load"])
+                self.assertIsNone(stop)
+                self.assertTrue(error)
+                conn.close.assert_called_once()
+                self.assertIsNone(mgr.sessions[ta.TID]["conn"])
+
     def test_clean_limits(self):
         long = "x" * 129
         data = {"mode": {"current": "a", "id": None, "options": [{"value": "a"}, {"value": long}, {"value": 3},

@@ -4078,7 +4078,8 @@ def open_attachment_path(path, home):
     if ".." in re.split(r"[\\/]", path):
         raise ApiError(400, "bad_path")
     norm = os.path.normpath(path)
-    if os.path.realpath(norm) != norm or (rel_to_home(norm, home) is None and not _is_agy_upload(norm, home)):
+    rel = rel_to_home(norm, home)
+    if os.path.realpath(norm) != norm or (rel is None and not _is_agy_upload(norm, home)) or _blocked_top(rel or ""):
         raise ApiError(400, "bad_path")
     if IS_WINDOWS and is_reparse_point(norm):
         raise ApiError(400, "bad_path")
@@ -4112,6 +4113,7 @@ def parse_transcript(lines, limit=50):
         return _parse_agy_transcript(recs, limit)
     turns = []
     tools = {}
+    has_sends = False
     for rec in recs:
         if rec.get("isMeta") or rec.get("isSidechain"):
             continue
@@ -4191,7 +4193,8 @@ def parse_transcript(lines, limit=50):
                     tools[c["id"]] = t
                 parts.append(t)
                 if name in ATTACH_SEND_TOOLS:
-                    parts.extend(_send_file_parts(inp))
+                    t["_files"] = _send_file_parts(inp)
+                    has_sends = True
         if not parts:
             continue
         if turns and turns[-1]["role"] == "assistant":
@@ -4199,7 +4202,21 @@ def parse_transcript(lines, limit=50):
         else:
             turns.append({"role": "assistant", "parts": parts})
     cut = len(turns) > limit
-    return turns[-limit:] if limit else turns, cut
+    if limit:
+        turns = turns[-limit:]
+    if has_sends:
+        # 뒤에 오는 tool_result까지 읽은 뒤 해당 호출이 거절된 경우에만 그 첨부를 뺀다.
+        for turn in turns:
+            if turn["role"] != "assistant":
+                continue
+            parts = []
+            for part in turn["parts"]:
+                parts.append(part)
+                files = part.pop("_files", None)
+                if files and part["state"] != "error":
+                    parts.extend(files)
+            turn["parts"] = parts
+    return turns, cut
 
 
 def ps_lstart(pid, runner=None):
@@ -7891,9 +7908,10 @@ class HookHold:
     """붙잡힌 훅 요청 하나. state: waiting → decided(폰 답) | gone(PC가 먼저 답해 연결 끊김) | expired(시간 초과)."""
 
     def __init__(self, agent, event_name, kind, tool_name, tool_input, status, prompts, always_perms=None,
-                 questions=None, acp=False):
+                 questions=None, acp=False, acp_allow_once=True):
         self.agent = agent
         self.acp = acp  # ACP session/request_permission 붙잡기: 결과는 훅 출력이 아니라 {decision} 모양(acp_outcome이 읽는다)
+        self.acp_allow_once = acp_allow_once
         self.event_name = event_name
         self.kind = kind  # permission | question | plan
         self.tool_name = tool_name
@@ -7914,6 +7932,8 @@ class HookHold:
         return self.prompts[min(self.qi, len(self.prompts) - 1)]
 
     def allow(self, updated_input=None, perms=None):
+        if self.acp and not perms and not self.acp_allow_once:
+            return self.deny("no_allow_once")
         if self.agent == "agy" or self.acp:
             return {"decision": "allow", "always": True} if perms else {"decision": "allow"}
         if self.event_name == "PreToolUse":
@@ -7994,11 +8014,19 @@ def hook_permission_hold(agent, body):
                     [_hook_card_id(p, inp, nonce)], always_perms=perms)
 
 
+def acp_option_id(options, kind):
+    for o in options:
+        if isinstance(o, dict) and o.get("kind") == kind and isinstance(o.get("optionId"), str) and o["optionId"]:
+            return o["optionId"]
+    return None
+
+
 def acp_permission_hold(tool, inp, options, title=None, agent="agy"):
     """ACP의 session/request_permission → 훅 승인 카드와 같은 모양의 붙잡기. allow_always 선택지가 있으면
     "이 세션 동안 허용" 카드 선택지를 더한다(always_perms가 그 표시). 카드 제목은 에이전트별 표(ACP_AGENTS titles)."""
     nonce = secrets.token_hex(8)
-    has_always = any(isinstance(o, dict) and o.get("kind") == "allow_always" for o in options)
+    has_always = acp_option_id(options, "allow_always") is not None
+    has_once = acp_option_id(options, "allow_once") is not None
     opts = [("Yes", None)]
     always = None
     if has_always:
@@ -8011,7 +8039,7 @@ def acp_permission_hold(tool, inp, options, title=None, agent="agy"):
                 hook_tool_body(tool, inp), opts, selected=0, always_index=always, reject_index=reject)
     status = {"state": "blocked", "kind": "permission", "msg": "approve %s" % tool, "app": HOOK_APPS[agent]}
     return HookHold(agent, "PermissionRequest", "permission", tool, inp, status, [_hook_card_id(p, inp, nonce)],
-                    always_perms=["session"] if has_always else None, acp=True)
+                    always_perms=["session"] if has_always else None, acp=True, acp_allow_once=has_once)
 
 
 def hook_question_hold(agent, body):
@@ -9924,17 +9952,15 @@ class AcpConn:
 
 def acp_outcome(options, result):
     """폰 답(HookHold 결과) → session/request_permission 응답의 outcome. 맞는 선택지가 없으면 cancelled."""
-    def pick(*kinds):
-        for k in kinds:
-            for o in options:
-                if isinstance(o, dict) and o.get("kind") == k and isinstance(o.get("optionId"), str):
-                    return o["optionId"]
-        return None
     oid = None
     if isinstance(result, dict) and result.get("decision") == "allow":
-        oid = (pick("allow_always") if result.get("always") else None) or pick("allow_once", "allow_always")
+        if result.get("always"):
+            oid = acp_option_id(options, "allow_always")
+        oid = oid or acp_option_id(options, "allow_once") or acp_option_id(options, "reject_once")
     elif isinstance(result, dict) and result.get("decision") == "deny":
-        oid = pick("reject_once", "reject_always")
+        oid = acp_option_id(options, "reject_once")
+        if not oid and result.get("reason") != "no_allow_once":
+            oid = acp_option_id(options, "reject_always")
     return {"outcome": "selected", "optionId": oid} if oid else {"outcome": "cancelled"}
 
 
@@ -10016,6 +10042,18 @@ def acp_title_from_prompt(text):
     if not t:
         return None
     return t[:ACP_TITLE_MAX].rstrip() + "…" if len(t) > ACP_TITLE_MAX else t
+
+
+class _LocalRedirect(urllib.request.HTTPRedirectHandler):
+    """모델·GPU 중개기 키는 같은 출처로 이동할 때만 유지한다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(redirected.full_url)
+        if old.scheme != new.scheme or old.netloc.lower() != new.netloc.lower():
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 class AcpManager:
@@ -10338,7 +10376,7 @@ class AcpManager:
         req = urllib.request.Request(url.rstrip("/") + "/models", method="GET",
                                      headers={"Authorization": "Bearer " + (key or "local")})
         try:
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.build_opener(_LocalRedirect).open(req, timeout=5) as r:
                 raw = r.read(1 << 20)
         except (urllib.error.URLError, OSError, ValueError) as e:
             log.warning("로컬 모델 목록 읽기 실패: %s", type(e).__name__)
@@ -10483,7 +10521,7 @@ class AcpManager:
                                      headers={"Authorization": "Bearer " + (key or ""),
                                               "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.build_opener(_LocalRedirect).open(req, timeout=timeout) as r:
                 status, raw = r.status, r.read(1 << 20)
         except urllib.error.HTTPError as e:
             with e:
@@ -10805,7 +10843,7 @@ class AcpManager:
                 res = conn.request("session/resume", params, timeout=AGY_ACP_INIT_SEC)
             conn.learn(res)
             self._safe_mode(agent, conn, sid, res)
-            self._reapply(tid, agent, conn, sid)
+            self._reapply(tid, agent, conn, sid, modes_missing=not res.get("modes"))
             self._register(tid, agent, sid, cwd, conn)
             self._arm_log(conn, tid, agent)  # load 응답 뒤부터: load가 다시 보낸 지난 대화는 적지 않는다
         except AcpError:
@@ -10814,16 +10852,30 @@ class AcpManager:
             raise
         return conn
 
-    def _reapply(self, tid, agent, conn, sid):
-        """guard 뒤에 사용자가 웹에서 고른 값(s["user_set"])을 다시 적용한다. 그래서 사용자가 고른 권한 무시는 다시 열어도
-        남고, 고르지 않은 우회 모드는 guard가 묻는 모드로 되돌린 채 둔다. 실패해도 세션은 연다(로그만)."""
+    def _reapply(self, tid, agent, conn, sid, *, modes_missing):
+        """guard 뒤에 사용자가 고른 값을 다시 적용한다. 모드 목록이 누락되면 선택을 보류하고 목록에서 사라진 모드는
+        잊는다. 에이전트가 지원하는 모드로 바꾸기를 거절하면 더 넓은 권한으로 진행하지 않는다."""
         with self.lock:
             s = self.sessions.get(tid)
             want = dict(s.get("user_set") or {}) if s else {}
         for kind, value in want.items():
             entry = conn.choices(agent).get(kind)
+            if kind == "mode" and entry is None:
+                if modes_missing:
+                    log.warning("acp 모드 목록 누락 %s mode=%s: 안전 모드 유지", tid, value)
+                elif conn.mode != value:  # 고정 모드가 저장한 모드와 다르면 권한 확대를 막는다
+                    raise AcpError("Saved permission mode unavailable: %s" % value)
+                continue
             if entry is None or value not in [o["value"] for o in entry["options"]]:
-                log.info("acp 설정 다시 적용 못 함 %s %s=%s: 선택지에 없음", tid, kind, value)
+                if kind == "mode":
+                    with self.lock:
+                        s = self.sessions.get(tid)
+                        if s and (s.get("user_set") or {}).get("mode") == value:
+                            del s["user_set"]["mode"]
+                    self.save()
+                    log.warning("acp 저장한 모드 삭제 %s mode=%s: 선택지에 없어 안전 모드 유지", tid, value)
+                else:
+                    log.info("acp 설정 다시 적용 못 함 %s %s=%s: 선택지에 없음", tid, kind, value)
                 continue
             if entry["current"] == value:
                 continue
@@ -10832,6 +10884,8 @@ class AcpManager:
                 log.info("acp 설정 다시 적용 %s %s=%s", tid, kind, value)
             except AcpError as e:
                 log.warning("acp 설정 다시 적용 실패 %s %s=%s: %s", tid, kind, value, e)
+                if kind == "mode":
+                    raise AcpError("Could not restore permission mode %s: %s" % (value, e)) from e
 
     @staticmethod
     def _apply(conn, sid, kind, entry, value):
@@ -10853,7 +10907,8 @@ class AcpManager:
             conn.mode = value
 
     def set_config(self, tid, kind, value, launch_fn):
-        """웹에서 고른 설정(모델·노력·권한 모드)을 바꾼다. 연결이 없으면 session/load로 다시 연다(턴은 보내지 않는다).
+        """웹에서 고른 설정을 바꾼다. 연결이 없으면 모드는 다음에 열 때 적용하고, 모델·노력은 session/load로 다시 연다.
+        모드 해제(None·빈 문자열)는 저장한 선택을 지우고 유휴 연결도 닫아 다음 글 전에 권한을 다시 확인한다.
         launch_fn()은 연결을 열 때만 부른다. 400 bad_value(선택지에 없음), 409 unsupported(ACP 세션 아님)·busy(여는
         중)·not_running(임대가 필요한 로컬 모델)·acp_failed(다시 열기 실패)·config_failed(에이전트가 바꾸기를 거절)."""
         with self.lock:
@@ -10862,16 +10917,30 @@ class AcpManager:
                 raise ApiError(409, "unsupported")
             agent, sid, cwd = s["agent"], s["sid"], s["cwd"]
             entry = self._seen_choices(s).get(kind) if kind in ACP_CHOICE_KINDS else None
-            if not isinstance(value, str) or entry is None or value not in [o["value"] for o in entry["options"]]:
+            clear_mode = kind == "mode" and value in (None, "")
+            if not clear_mode and (entry is None or value not in [o["value"] for o in entry["options"]]):
                 raise ApiError(400, "bad_value")
             conn = s["conn"] if s["conn"] is not None and not s["conn"].closed.is_set() else None
             opening = conn is None
-            if opening:
-                if s["busy"]:
-                    raise ApiError(409, "busy")
+            if (opening or clear_mode) and s["busy"]:
+                raise ApiError(409, "busy")
+            save_only = kind == "mode" and (opening or clear_mode)
+            if save_only:
+                s["conn"] = None
+                s["user_set"] = acp_clean_user_set(dict(s.get("user_set") or {}, mode=value))
+                s["seen_mode"] = value or None
+                if entry is not None:
+                    s["seen_choices"] = dict(s["seen_choices"], mode=dict(entry, current=value or None))
+            elif opening:
                 if self._leased(agent):
                     raise ApiError(409, "not_running")
                 s["busy"] = True  # 여는 동안 다른 글·설정이 프로세스를 하나 더 띄우지 않게
+        if save_only:
+            if conn is not None:
+                conn.close()
+            log.info("acp 설정 %s mode=%s", tid, value)
+            self.save()
+            return
         try:
             if opening:
                 try:
@@ -11062,13 +11131,14 @@ class AcpManager:
         """세션 등록(tid, agent, session_id, cwd, 제목, 마지막 시각)과 배운 Claude 맥락 창을 원자적으로 쓴다."""
         if not self.state_path:
             return
-        with self.lock:
-            out = {t: dict(zip(("mode", "model"), self._seen(s)), agent=s.get("agent", "agy"), session_id=s["sid"],
-                           cwd=s["cwd"], last=s.get("wall") or self.wall(), title=s.get("title"),
-                           choices=self._seen_choices(s) or None, user_set=acp_clean_user_set(s.get("user_set")) or None)
-                   for t, s in self.sessions.items() if s.get("sid") and s.get("cwd")}
-        data = {"version": 1, "sessions": out, "claude_windows": dict(CLAUDE_CONTEXT_SEEN)}
+        # 쓰기 순서가 정해진 뒤 복사해야 늦게 끝난 저장이 해제한 권한을 되살리지 않는다.
         with self._save_lock:
+            with self.lock:
+                out = {t: dict(zip(("mode", "model"), self._seen(s)), agent=s.get("agent", "agy"), session_id=s["sid"],
+                               cwd=s["cwd"], last=s.get("wall") or self.wall(), title=s.get("title"),
+                               choices=self._seen_choices(s) or None, user_set=acp_clean_user_set(s.get("user_set")) or None)
+                       for t, s in self.sessions.items() if s.get("sid") and s.get("cwd")}
+            data = {"version": 1, "sessions": out, "claude_windows": dict(CLAUDE_CONTEXT_SEEN)}
             try:
                 write_private(self.state_path, data)
             except OSError as e:
@@ -12452,6 +12522,8 @@ class App:
     def _hook_decide(self, tid, hold, result):
         if not self.hooks.finish(hold, "decided", result):
             raise ApiError(409, "not_blocked")  # 그사이 PC에서 답했거나 시간이 지났다
+        if hold.acp and result.get("reason") == "no_allow_once":
+            raise ApiError(409, "no_allow_once")  # 거절을 확정한 뒤 카드와 알림 양쪽에 알린다
         if isinstance(result.get("decision"), str):  # agy
             log.info("훅 답 %s %s", tid, result["decision"])
         else:
@@ -13202,12 +13274,14 @@ class App:
 
     def api_config(self, tid, body):
         """웹에서 ACP 세션의 모델·노력·권한 모드를 바꾼다. body {"kind": "model"|"effort"|"mode", "value": 원래 값}.
+        mode에서 명시한 null·빈 문자열은 저장한 모드를 해제한다.
         → {"ok": true, "status": 갱신된 상태 줄}. 400 bad_value, 404, 409 unsupported·busy·not_running·acp_failed·
         config_failed."""
         if not isinstance(tid, str) or not ID_RE.match(tid):
             raise ApiError(400, "bad_id")
         kind, value = body.get("kind"), body.get("value")
-        if kind not in ACP_CHOICE_KINDS or not isinstance(value, str) or not 0 < len(value) <= ACP_CHOICE_STR:
+        clear_mode = kind == "mode" and "value" in body and value in (None, "")
+        if kind not in ACP_CHOICE_KINDS or (not clear_mode and not _choice_str(value)):
             raise ApiError(400, "bad_value")
         if not self.hooks.has(tid):
             raise ApiError(404, "not_found")

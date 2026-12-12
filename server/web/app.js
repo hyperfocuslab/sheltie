@@ -228,6 +228,8 @@
       ${S.notice ? `<div class="auth-err" role="alert">${esc(S.notice)}</div>` : ""}<div class="foot">${ctxHtml}${S.notice ? "" : `<div class="hint">${canSend ? "Enter 보내기 · Shift+Enter 줄바꿈" : "이 세션은 PC 터미널에서 직접 실행돼서 승인·질문 답만 할 수 있습니다."}</div>`}</div>${menuHtml}</div></div>`;
     const fa = document.activeElement, mfv = fa && fa.closest && fa.closest("#cmenu") ? fa.dataset.v : null;
     const changed = swap(el, html, keepForm);
+    // 폴링 중 S.prompts가 먼저 바뀌어도 클릭한 카드의 ID와 선택지로 답한다.
+    if (prompt) el.querySelector(".card")._prompt = prompt;
     placeMenu();
     if (changed && mfv != null) { const f = Array.from(document.querySelectorAll("#cmenu [data-v]")).find((x) => x.dataset.v === mfv); if (f) f.focus(); }  // 2~3초 다시 그리기에도 메뉴 포커스 유지
     hydrateImages(t.id);
@@ -300,7 +302,7 @@
     const dis = S.busy ? " disabled" : "";
     if (p.kind === "approval") {
       const alw = p.always_index != null;
-      return `<div class="card" role="group" aria-label="권한 요청">
+      return `<div class="card" data-prompt-id="${esc(p.id)}" role="group" aria-label="권한 요청">
         <div class="card-head"><span class="kind">권한 요청</span><b>${esc(p.title)}</b><em>${waited}</em></div>
         <div class="card-body">${esc(p.body || p.question || "")}</div>
         <div class="card-actions"><button class="btn primary" data-act="approve"${dis}>허용</button>${alw ? `<button class="btn" data-act="always"${dis}>이 세션 동안 허용</button>` : ""}<button class="btn danger" data-act="reject"${dis}>거부</button></div>${err}</div>`;
@@ -309,7 +311,7 @@
     const picks = S.picks[p.id] || [];
     const opts = (p.options || []).filter((o) => o.index !== p.free_text_index);
     const free = p.free_text_index != null && !multi;
-    return `<div class="card" role="group" aria-label="답변 요청">
+    return `<div class="card" data-prompt-id="${esc(p.id)}" role="group" aria-label="답변 요청">
       <div class="card-head"><span class="kind">답변 요청</span>${p.title ? `<b>${esc(p.title)}</b>` : ""}<em>${waited}</em></div>
       ${p.body ? `<div class="card-body">${esc(p.body)}</div>` : ""}
       <div class="card-q">${esc(p.question)}</div>
@@ -468,19 +470,34 @@
   // ───────── 동작 ─────────
   async function act(name, b) {
     const sel = selected();
+    const card = b && b.closest(".card");
+    const p = card && card._prompt;
     const approveIdx = (p) => (p.approve_index != null ? p.approve_index : 0);
     const answer = async (answerBody) => {
-      const p = S.prompts[sel.id];
       if (!p) return;
+      const clearPrompt = () => {
+        if (S.prompts[sel.id]?.id === p.id) delete S.prompts[sel.id];
+        delete S.picks[p.id];
+      };
       S.busy = true; S.cardError = null; renderMain();
       try {
         await client.answerPrompt(sel.id, p.id, answerBody);
-        delete S.prompts[sel.id]; delete S.picks[p.id];
+        clearPrompt();
         refreshSoon(400);
       } catch (e) {
         if (e.unauthorized) return;
+        if (e.code === "no_allow_once") {
+          clearPrompt();
+          if (S.selected === sel.id) {
+            const message = "한 번 허용을 지원하지 않아 요청을 거부했습니다.";
+            S.notice = message;
+            setTimeout(() => { if (S.notice === message) { S.notice = null; renderMain(); } }, 4000);
+          }
+          refreshSoon(400);
+          return;
+        }
         S.cardError = A.errorText(e);
-        if (e.code === "prompt_changed" || e.code === "not_blocked") { delete S.prompts[sel.id]; refreshSoon(0); }
+        if (e.code === "prompt_changed" || e.code === "not_blocked") { clearPrompt(); refreshSoon(0); }
       } finally { S.busy = false; renderMain(); }
     };
     if (name === "token") {
@@ -491,17 +508,16 @@
       catch (e) { S.authError = A.errorText(e); }
       S.busy = false; return render();
     }
-    if (name === "approve" && sel) return answer({ option_index: approveIdx(S.prompts[sel.id] || {}) });
-    if (name === "always" && sel) return answer({ option_index: (S.prompts[sel.id] || {}).always_index });
-    if (name === "reject" && sel) return answer({ option_index: (S.prompts[sel.id] || {}).reject_index });
-    if (name === "pick" && sel) {
-      const p = S.prompts[sel.id];
+    if (name === "approve" && sel && p) return answer({ option_index: approveIdx(p) });
+    if (name === "always" && sel && p) return answer({ option_index: p.always_index });
+    if (name === "reject" && sel && p) return answer({ option_index: p.reject_index });
+    if (name === "pick" && sel && p) {
       const i = Number(b.dataset.i);
-      if (p && p.multi_select) { const a = S.picks[p.id] || (S.picks[p.id] = []); const k = a.indexOf(i); if (k >= 0) a.splice(k, 1); else a.push(i); return renderMain(); }
+      if (p.multi_select) { const a = S.picks[p.id] || (S.picks[p.id] = []); const k = a.indexOf(i); if (k >= 0) a.splice(k, 1); else a.push(i); return renderMain(); }
       return answer({ option_index: i });
     }
-    if (name === "picks" && sel) return answer({ option_indices: (S.picks[(S.prompts[sel.id] || {}).id] || []).slice().sort((x, y) => x - y) });
-    if (name === "freetext" && sel) { const v = ($("#ft").value || "").trim(); if (v) return answer({ text: v }); return; }
+    if (name === "picks" && sel && p) return answer({ option_indices: (S.picks[p.id] || []).slice().sort((x, y) => x - y) });
+    if (name === "freetext" && sel && p) { const v = (card.querySelector("#ft").value || "").trim(); if (v) return answer({ text: v }); return; }
     if (name === "send" && sel) {
       const ta = $("#msg"); const text = ta && ta.value.trim();
       if (!text) return;
@@ -623,7 +639,7 @@
     }
     if (e.target.id === "msg" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); const s = $(".send"); if (!s.disabled) s.click(); }
     if (e.target.id === "tk" && e.key === "Enter") { e.preventDefault(); const s = $('[data-act="token"]'); if (s && !s.disabled) s.click(); }
-    if (e.target.id === "ft" && e.key === "Enter" && !e.isComposing) { e.preventDefault(); act("freetext"); }
+    if (e.target.id === "ft" && e.key === "Enter" && !e.isComposing) { e.preventDefault(); act("freetext", e.target); }
   });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && S && S.auth === "ok") [pollList, pollUsage, pollDetail].forEach((p) => p && p.now()); });
   window.setInterval(() => { if (S && S.auth === "ok" && S.conn === "ok") renderTop(); }, 30000);

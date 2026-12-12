@@ -26,6 +26,11 @@ def send_file(tid, files, caption=None):
         {"type": "text", "text": "시트"}, {"type": "tool_use", "id": tid, "name": "SendUserFile", "input": inp}]}}
 
 
+def result(tid, failed):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": tid, "is_error": failed, "content": "denied" if failed else "ok"}]}}
+
+
 def user_image(data, text="이거 봐"):
     return {"type": "user", "message": {"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png",
@@ -46,6 +51,17 @@ class ParseTests(unittest.TestCase):
                                     "caption": "A / B"})
         self.assertEqual((parts[3]["media"], parts[4]["media"]), ("video", "file"))
         self.assertNotIn("caption", parts[3])
+
+    def test_rejected_send_removes_only_its_own_file_parts(self):
+        for name in hr.ATTACH_SEND_TOOLS:
+            with self.subTest(name=name):
+                denied = send_file("a", ["/h/private.txt", "/h/shared.txt"])
+                denied["message"]["content"][1]["name"] = name
+                turns = self.parse([denied, send_file("b", ["/h/shared.txt"]), result("b", False), result("a", True)])
+                parts = turns[0]["parts"]
+                self.assertEqual([p["state"] for p in parts if p["kind"] == "tool"], ["error", "ok"])
+                self.assertEqual([p["ref"] for p in parts if p["kind"] == "file"], ["/h/shared.txt"])
+                self.assertEqual(hr.transcript_refs(turns), {"/h/shared.txt"})
 
     def test_user_inline_image_and_upload_path(self):
         turns = self.parse([user_image(PNG), {"type": "user", "message": {"role": "user", "content":
@@ -112,6 +128,27 @@ class AttachmentHttpTests(unittest.TestCase):
 
     def test_sent_file_served(self):
         self.assertEqual(self.get(self.sent[0]), (200, b"JPEGDATA", "image/jpeg"))
+
+    def test_denied_file_is_not_opened(self):
+        with open(self.jsonl, "a") as f:
+            f.write(json.dumps(result("t1", True)) + "\n")
+        with mock.patch.object(hr, "open_attachment_path", wraps=hr.open_attachment_path) as opened:
+            self.assertEqual(self.get(self.sent[0])[0], 404)
+            opened.assert_not_called()
+
+    def test_attachment_blocks_hidden_home_dirs_like_file_browser(self):
+        for windows, top in [(False, "lIbRaRy"), (True, "aPPdAtA")]:
+            with self.subTest(top=top), mock.patch.object(hr, "IS_WINDOWS", windows), \
+                    mock.patch.object(sys, "platform", "win32" if windows else "darwin"), \
+                    mock.patch.object(hr, "is_reparse_point", return_value=False):
+                os.mkdir(os.path.join(self.home, top))
+                self.write(top + "/fixture.txt", b"PRIVATE")
+                path = os.path.join(self.home, top, "fixture.txt")
+                with mock.patch.object(hr, "_open_regular") as opened:
+                    with self.assertRaises(hr.ApiError) as err:
+                        hr.open_attachment_path(path, self.home)
+                    self.assertEqual(err.exception.body["error"], "bad_path")
+                    opened.assert_not_called()
 
     def test_needs_token(self):
         self.assertEqual(self.get(self.sent[0], token="wrong")[0], 401)

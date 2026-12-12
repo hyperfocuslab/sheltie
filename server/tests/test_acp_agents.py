@@ -184,6 +184,35 @@ class AcpStartBranchTests(AcpAgentBase):
 
 
 class AcpPermissionTests(AcpAgentBase):
+    def test_missing_allow_once_rejects_and_reports_both_answer_paths(self):
+        opts = [{"kind": "allow_always", "optionId": "session"}, {"kind": "reject_once", "optionId": "no"}]
+        self.app.hooks.touch(TID, "claude", {"session_id": SID, "cwd": self.work}, self.home)
+        for card in (False, True):
+            with self.subTest(card=card):
+                hold = hr.acp_permission_hold("Write", {}, opts, agent="claude")
+                self.app.hooks.add_hold(TID, hold)
+                pid = hold.prompt()["id"]
+                if card:
+                    response = self.prompt_answer(TID, {"prompt_id": pid, "option_index": 0})
+                else:
+                    response = self.answer(TID, {"prompt_id": pid, "action": "approve"})
+                self.app.hooks.pop_hold(TID, hold)
+                self.assertTrue(hold.event.is_set())
+                self.assertEqual(hr.acp_outcome(opts, hold.result), {"outcome": "selected", "optionId": "no"})
+                self.assertEqual(response, (409, {"error": "no_allow_once"}))
+
+    def test_allow_once_never_selects_a_persistent_option(self):
+        always = {"kind": "allow_always", "optionId": "session"}
+        reject = {"kind": "reject_once", "optionId": "no"}
+        for opts in ([always], [always, {"kind": "reject_always", "optionId": "never"}],
+                     [always, reject], [always, reject, {"kind": "allow_once", "optionId": ""}]):
+            with self.subTest(opts=opts):
+                hold = hr.acp_permission_hold("Write", {}, opts)
+                expected = {"outcome": "selected", "optionId": "no"} if reject in opts else {"outcome": "cancelled"}
+                self.assertEqual(hr.acp_outcome(opts, hold.allow()), expected)
+                self.assertEqual(hr.acp_outcome(opts, hold.allow(perms=hold.always_perms)),
+                                 {"outcome": "selected", "optionId": "session"})
+
     def test_claude_card_allow_then_deny(self):
         self.start("ask Write")
         p = self.blocked(TID)
